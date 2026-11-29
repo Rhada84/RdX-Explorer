@@ -1,0 +1,9 @@
+<!-- Cole este bloco dentro de <gameList> ... </gameList> do arquivo
+     /roms/ports/gamelist.xml (se esse arquivo ainda não existir, crie-o
+     com <?xml version="1.0"?><gameList> ... </gameList> em volta). -->
+<game>
+  <path>./RdX Explorer.sh</path>
+  <name>RdX Explorer</name>
+  <desc>Explorador de arquivos que extrai zip, 7z, rar, tar e outros direto no console.</desc>
+  <image>./images/RdX_Explorer.png</image>
+</game>

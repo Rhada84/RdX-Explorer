@@ -1,0 +1,145 @@
+RdX EXPLORER para R36S (dArkOS)
+===============================
+
+Instalação
+----------
+Copie para a pasta "ports" do cartão (partição EASYROMS):
+  ports/RdX Explorer.sh
+  ports/RdXExplorer/   (pasta inteira)
+
+No EmulationStation: atualize a lista de jogos e abra "Ports > RdX Explorer".
+
+Atualizando da versão anterior: sobrescreva o "RdX Explorer.sh" e a pasta
+RdXExplorer. Se ainda tiver o antigo "Extrator" (ports/Extrator.sh e a pasta
+ports/Extrator), apague-os.
+
+Ícone (opcional)
+----------------
+Copie a pasta "images" para /roms/ports e cole o bloco do arquivo
+gamelist-trecho.xml dentro do /roms/ports/gamelist.xml (reinicie o
+EmulationStation depois).
+
+Controles
+---------
+Lista de arquivos:
+  Cima/Baixo ...... mover
+  Esq/Dir ou L/R .. pular uma página
+  A ............... abrir pasta / extrair o arquivo / ler PDF ou DOCX
+  B ............... voltar uma pasta
+  X ............... marcar/desmarcar o item, arquivo ou pasta (e descer um)
+  Y ............... operações: copiar, recortar, colar, renomear, excluir,
+                    nova pasta (vale para os itens marcados com X, ou para o
+                    item selecionado se não houver marcados)
+  SELECT .......... ordenar a lista (Nome > Data > Tamanho)
+  START ........... menu (extrair marcados, marcar, Opções, sair)
+  START + SELECT .. sair do app (em qualquer tela)
+
+Janela de extração (abre ao apertar A num arquivo):
+  Cima/Baixo ...... escolher a linha
+  Esq/Dir ......... alterar a opção da linha
+  A ............... confirmar
+  B ............... cancelar
+O cursor já começa em "Extrair": A, A extrai direto, como antes.
+
+Operações com arquivos (botão Y)
+--------------------------------
+- Copiar / Recortar guardam os itens (aparece "Copiar 2" ou "Mover 2" no
+  topo). Vá até a pasta de destino, aperte Y > Colar aqui. Se já existir um
+  arquivo com o mesmo nome, o novo vira "nome (2)". Dá para cancelar com B.
+- Renomear e Nova pasta abrem um teclado na tela: direcional move, A digita,
+  B apaga, X espaço, Y maiúsculas, L/R movem o cursor, START confirma.
+- Excluir pede confirmação (começa em Cancelar) e não dá para desfazer.
+- Pastas do primeiro nível (/usr, /roms, etc.) não podem ser apagadas,
+  movidas ou renomeadas. Arquivos ocultos (.nome) e de sistema não aparecem.
+- Arquivos de texto (.txt, .log, .json, .sh, .md...) abrem no leitor com A.
+
+Funções
+-------
+1) Ver conteúdo: a janela mostra o tamanho descompactado e quantos itens há
+   (calculado em segundo plano). Avisa em vermelho se não couber no espaço
+   livre do destino. A linha "Ver o conteúdo do arquivo" lista tudo o que há
+   dentro, com os tamanhos.
+
+2) Extrair vários: marque arquivos com X (a marca vale mesmo trocando de
+   pasta) e abra START > "Extrair arquivos marcados". Eles são extraídos um
+   de cada vez, com a mesma configuração de destino. B cancela durante a
+   extração (o que já foi extraído é mantido).
+
+3) Destino (linha "Destino", Esq/Dir para trocar):
+   - Ao lado, em subpasta com o nome ........ jogo.zip -> pasta "jogo"
+   - Ao lado, direto (sem subpasta) ......... extrai na própria pasta
+   - Outra pasta, em subpasta com o nome .... na pasta que você escolher
+   - Outra pasta, direto (sem subpasta)
+   Nos modos "outra pasta" aparece a linha "Pasta de destino": aperte A para
+   navegar e escolha com "Usar esta pasta". O último modo usado é lembrado
+   até fechar o app.
+
+Apagar o original: marque a caixa na janela de extração. O arquivo só é
+apagado se tudo foi extraído sem nenhum item ignorado.
+
+Leitor de PDF e DOCX
+--------------------
+Na lista, os arquivos .pdf e .docx aparecem junto com as pastas. Aperte A
+para ler:
+  Cima/Baixo ...... rolar
+  Esq/Dir ou L/R .. página para trás / para frente
+  X / Y ........... aumentar / diminuir a letra (5 tamanhos)
+  A ............... trocar o tema (claro, escuro, sépia)
+  START ........... ir ao início / ao fim
+  B ............... fechar (a posição, a letra e o tema ficam salvos)
+Segurar o direcional rola continuamente.
+Limites: o leitor mostra só o texto (imagens do DOCX aparecem como
+"[imagem]"). PDF escaneado (só imagem) e PDF com senha não abrem; o app avisa.
+Arquivo .doc antigo: salve como .docx. PDFs grandes carregam em segundo plano
+e já dá para ler enquanto terminam.
+
+Opções (START > Opções)
+-----------------------
+  Tema ............. Dia (claro) ou Noite (escuro); vale para o app todo
+  Ordenar a lista .. Nome, Data ou Tamanho (também no botão SELECT)
+  Mostrar todos .... Sim: lista todos os arquivos (menos os de sistema/ocultos);
+                     Não: só compactados e documentos
+  Configurar botões  refaz o mapeamento dos botões
+  Ajustar tela ..... escolhe a resolução (veja abaixo)
+O tema e a ordem ficam salvos em opcoes.json.
+
+Telas
+-----
+O app detecta a tela (640x480, 854x480, 1280x720...) e a interface preenche
+a tela inteira, com o mesmo tamanho de letra em todas. Se a imagem ainda
+aparecer pequena ou cortada: START > "Ajustar tela (resolução)", escolha uma
+resolução com Esq/Dir e aperte "Aplicar e testar". O app reinicia nesse modo
+e pergunta se está bom; aperte qualquer botão para manter. Sem resposta em
+12 segundos ele volta sozinho ao modo anterior (não dá para ficar preso numa
+tela preta). Alternativa manual: arquivo tela.txt na pasta RdXExplorer com,
+por exemplo, 854x480.
+
+Botões
+------
+Na primeira vez que abrir em cada aparelho, o app pede os botões um a um:
+CIMA, BAIXO, ESQUERDA, DIREITA, A, B, START, X, Y, SELECT, L, R e o
+analógico (Y, SELECT, L, R e analógico são opcionais: para pular um botão
+aperte um botão já usado; para pular o analógico aperte qualquer botão).
+Se você já tinha botões configurados, o app pergunta só os que faltam. Fica salvo em botoes_usuario.json e as
+próximas aberturas já vão direto. Cada tipo de controle tem o seu perfil, então
+o mesmo cartão pode ser usado em dois consoles (cada um pede uma vez).
+- L e R: pulam uma página na lista, no seletor de pastas e no leitor.
+- Analógico: move a seleção (esquerda/direita/cima/baixo) como o direcional.
+- Segurar um direcional, L, R ou o analógico repete.
+- Para refazer: START > Opções > Configurar botões (ou crie um arquivo vazio
+  "recalibrar" na pasta RdXExplorer).
+- Teclado de PC: setas, Enter (A), Backspace (B), X, Esc (START).
+
+Formatos: zip, 7z, rar (inclui rar5), tar, tar.gz, tar.bz2, tar.xz, tar.zst,
+cab, iso, lzh, cpio.
+
+Limitações
+----------
+- Arquivos com senha ainda não são suportados.
+- Arquivos em várias partes (.part1.rar, .7z.001) não são juntados.
+- Em tar.gz/tar.xz grandes, calcular o tamanho descompactado pode demorar
+  (acontece em segundo plano, você pode extrair sem esperar).
+
+Problemas
+---------
+Veja o arquivo RdXExplorer/log.txt e mande o conteúdo.
