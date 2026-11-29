@@ -1,0 +1,12 @@
+# arquivos gerados no aparelho
+ports/RdXExplorer/log.txt
+ports/RdXExplorer/botoes_usuario.json
+ports/RdXExplorer/opcoes.json
+ports/RdXExplorer/leitor.json
+ports/RdXExplorer/tela.json
+ports/RdXExplorer/tela.txt
+ports/RdXExplorer/tela_teste.json
+ports/RdXExplorer/recalibrar
+__pycache__/
+*.pyc
+*.zip
