@@ -1,5 +1,5 @@
-RdX EXPLORER para R36S (dArkOS)
-===============================
+RdX EXPLORER para R36S (dArkOS)  -  versão 1.0.0-beta.1
+=====================================================
 
 Instalação
 ----------
@@ -102,6 +102,20 @@ Opções (START > Opções)
   Configurar botões  refaz o mapeamento dos botões
   Ajustar tela ..... escolhe a resolução (veja abaixo)
 O tema e a ordem ficam salvos em opcoes.json.
+
+Planilhas (.xlsx, .csv, .tsv)
+-----------------------------
+A (na lista) abre a planilha como tabela, com colunas alinhadas, linha de
+títulos em destaque, números à direita e datas formatadas. Cada aba aparece em
+sequência ("Aba 1/3" no topo).
+  Cima/Baixo ...... rolar as linhas
+  Esq/Dir ......... mover as colunas (para planilhas largas)
+  L / R ........... página para cima / para baixo
+  X / Y ........... aumentar / diminuir a letra
+  A ............... tema    START ... início/fim    B ... fechar
+Mostra o valor já calculado das fórmulas (não recalcula). Abas ocultas não
+aparecem. Limites: 20 000 linhas e 100 colunas por aba. Arquivos .xls antigos
+ou com senha não abrem: salve como .xlsx.
 
 Telas
 -----
