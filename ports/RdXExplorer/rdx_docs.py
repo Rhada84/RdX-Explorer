@@ -1450,6 +1450,259 @@ def load_pdf(path, L):
                 pass
 
 
+# ---------------------------------------------------------------- planilhas (xlsx / csv)
+_NS_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_NS_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+SHEET_MAX_ROWS = 20000
+SHEET_MAX_COLS = 100
+_DATE_BUILTIN = set(range(14, 23)) | set(range(45, 48))
+
+
+def _col_index(ref):
+    n = 0
+    for ch in ref:
+        if "A" <= ch <= "Z":
+            n = n * 26 + ord(ch) - 64
+        elif "a" <= ch <= "z":
+            n = n * 26 + ord(ch) - 96
+        else:
+            break
+    return max(0, n - 1)
+
+
+def _fmt_number(txt):
+    try:
+        f = float(txt)
+    except ValueError:
+        return txt
+    if f == int(f) and abs(f) < 1e15:
+        return str(int(f))
+    return format(f, ".10g")
+
+
+def _serial_to_text(txt):
+    import datetime
+    try:
+        v = float(txt)
+        d = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=v)
+    except (ValueError, OverflowError):
+        return txt
+    if v == int(v):
+        return d.strftime("%d/%m/%Y")
+    if v < 1:
+        return d.strftime("%H:%M")
+    return d.strftime("%d/%m/%Y %H:%M")
+
+
+def _is_date_code(code):
+    c = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", code.lower())
+    return any(x in c for x in ("y", "d", "m", "h", "s")) and not re.search(r"[#0?]", c)
+
+
+def _sheet_kinds(z):
+    """Para cada estilo (índice de cellXfs): 'date', 'pct' ou ''."""
+    out = []
+    try:
+        root = ET.fromstring(z.read("xl/styles.xml"))
+    except (KeyError, ET.ParseError):
+        return out
+    custom = {}
+    for nf in root.iter(_NS_MAIN + "numFmt"):
+        try:
+            custom[int(nf.get("numFmtId"))] = nf.get("formatCode", "")
+        except (TypeError, ValueError):
+            pass
+    xfs = root.find(_NS_MAIN + "cellXfs")
+    if xfs is None:
+        return out
+    for xf in xfs.findall(_NS_MAIN + "xf"):
+        try:
+            nid = int(xf.get("numFmtId", "0"))
+        except ValueError:
+            nid = 0
+        if nid in _DATE_BUILTIN or (nid in custom and _is_date_code(custom[nid])):
+            out.append("date")
+        elif nid in (9, 10) or (nid in custom and "%" in custom[nid]):
+            out.append("pct")
+        else:
+            out.append("")
+    return out
+
+
+def _emit_sheet(loader, name, rows):
+    """rows: lista de listas de (texto, é_número). Emite título, larguras e linhas."""
+    while rows and not any(t for t, _n in rows[-1]):
+        rows.pop()
+    if not rows:
+        return False
+    ncols = max(1, min(SHEET_MAX_COLS, max(len(r) for r in rows)))
+    widths = [3] * ncols
+    for r in rows:
+        for i, (t, _n) in enumerate(r[:ncols]):
+            if len(t) > widths[i]:
+                widths[i] = len(t)
+    widths = [min(w, 32) for w in widths]
+    loader.blocks.append({"t": "sep", "text": name})
+    loader.blocks.append({"t": "cols", "w": widths})
+    for k, r in enumerate(rows):
+        cells = [t for t, _n in r[:ncols]] + [""] * (ncols - len(r))
+        nums = [n for _t, n in r[:ncols]] + [False] * (ncols - len(r))
+        loader.blocks.append({"t": "row", "cells": cells, "num": nums, "hdr": k == 0})
+    return True
+
+
+def _si_text(si):
+    ph = set()
+    for rph in si.iter(_NS_MAIN + "rPh"):
+        for t in rph.iter(_NS_MAIN + "t"):
+            ph.add(id(t))
+    return "".join(t.text or "" for t in si.iter(_NS_MAIN + "t") if id(t) not in ph)
+
+
+def load_xlsx(path, loader):
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise DocError("Arquivo .xlsx inválido ou protegido por senha (.xls antigo: salve como .xlsx)")
+    with z:
+        names = set(z.namelist())
+        if "xl/workbook.xml" not in names:
+            raise DocError("Arquivo .xlsx inválido (se for .xls antigo, salve como .xlsx)")
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for ev, el in ET.iterparse(z.open("xl/sharedStrings.xml"), events=("end",)):
+                if el.tag == _NS_MAIN + "si":
+                    shared.append(_si_text(el))
+                    el.clear()
+        kinds = _sheet_kinds(z)
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = {}
+        try:
+            for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+                rels[r.get("Id")] = r.get("Target", "")
+        except (KeyError, ET.ParseError):
+            pass
+        sheets = []
+        for sh in wb.iter(_NS_MAIN + "sheet"):
+            if sh.get("state") in ("hidden", "veryHidden"):
+                continue
+            tgt = rels.get(sh.get(_NS_REL + "id"), "").lstrip("/")
+            if not tgt.startswith("xl/"):
+                tgt = "xl/" + tgt
+            sheets.append((sh.get("name", "Planilha"), tgt))
+        if not sheets:
+            raise DocError("A planilha não tem abas visíveis")
+        loader.pages = len(sheets)
+        any_data = False
+        for si, (name, tgt) in enumerate(sheets):
+            if loader.cancel:
+                return
+            if tgt not in names:
+                continue
+            rows = []
+            truncated = False
+            last_r = 0
+            for ev, el in ET.iterparse(z.open(tgt), events=("end",)):
+                if el.tag != _NS_MAIN + "row":
+                    continue
+                rn = int(el.get("r", last_r + 1))
+                while last_r + 1 < rn and rn - last_r <= 20 and len(rows) < SHEET_MAX_ROWS:
+                    rows.append([])
+                    last_r += 1
+                last_r = rn
+                if len(rows) >= SHEET_MAX_ROWS:
+                    truncated = True
+                    break
+                cells = []
+                for c in el.findall(_NS_MAIN + "c"):
+                    ci = _col_index(c.get("r", ""))
+                    if ci >= SHEET_MAX_COLS:
+                        continue
+                    while len(cells) < ci:
+                        cells.append(("", False))
+                    t = c.get("t", "n")
+                    v = c.find(_NS_MAIN + "v")
+                    vt = v.text if v is not None and v.text is not None else ""
+                    isnum = False
+                    if t == "s":
+                        try:
+                            txt = shared[int(vt)]
+                        except (ValueError, IndexError):
+                            txt = ""
+                    elif t == "inlineStr":
+                        txt = "".join(x.text or "" for x in c.iter(_NS_MAIN + "t"))
+                    elif t == "b":
+                        txt = "VERDADEIRO" if vt == "1" else "FALSO"
+                    elif t in ("str", "e"):
+                        txt = vt
+                    else:
+                        try:
+                            kind = kinds[int(c.get("s", "0"))]
+                        except (ValueError, IndexError):
+                            kind = ""
+                        if not vt:
+                            txt = ""
+                        elif kind == "date":
+                            txt = _serial_to_text(vt)
+                        elif kind == "pct":
+                            try:
+                                txt = format(float(vt) * 100, ".10g") + "%"
+                            except ValueError:
+                                txt = vt
+                            isnum = True
+                        else:
+                            txt = _fmt_number(vt)
+                            isnum = True
+                    cells.append((txt.replace("\n", " ").replace("\t", " "), isnum))
+                rows.append(cells)
+                el.clear()
+            if truncated:
+                rows.append([("(planilha cortada em %d linhas)" % SHEET_MAX_ROWS, False)])
+            if _emit_sheet(loader, name, rows):
+                any_data = True
+            loader.page_done = si + 1
+        if not any_data:
+            raise DocError("A planilha está vazia")
+
+
+def load_csv(path, loader):
+    import csv
+    with open(path, "rb") as f:
+        data = f.read(8000000)
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    sample = text[:4096]
+    delim = ","
+    if path.lower().endswith(".tsv"):
+        delim = "\t"
+    else:
+        counts = {d: sample.count(d) for d in (";", ",", "\t", "|")}
+        best = max(counts, key=counts.get)
+        if counts[best] > 0:
+            delim = best
+    rows = []
+    for rec in csv.reader(text.splitlines(), delimiter=delim):
+        if len(rows) >= SHEET_MAX_ROWS:
+            rows.append([("(arquivo cortado em %d linhas)" % SHEET_MAX_ROWS, False)])
+            break
+        row = []
+        for cell in rec[:SHEET_MAX_COLS]:
+            cell = cell.replace("\t", " ")
+            try:
+                float(cell.replace(",", "."))
+                isn = bool(cell.strip())
+            except ValueError:
+                isn = False
+            row.append((cell, isn))
+        rows.append(row)
+    if not _emit_sheet(loader, os.path.basename(path), rows):
+        raise DocError("Arquivo vazio")
+    loader.pages = 1
+    loader.page_done = 1
+
+
 # ==========================================================================
 # carregador (thread)
 # ==========================================================================
@@ -1457,7 +1710,9 @@ class DocLoader(threading.Thread):
     def __init__(self, path):
         super().__init__(daemon=True)
         self.path = path
-        self.kind = "pdf" if path.lower().endswith(".pdf") else "docx"
+        low = path.lower()
+        self.kind = ("pdf" if low.endswith(".pdf") else "xlsx" if low.endswith(".xlsx")
+                     else "csv" if low.endswith((".csv", ".tsv")) else "docx")
         self.blocks = []
         self.done = False
         self.msg = ""
@@ -1469,6 +1724,10 @@ class DocLoader(threading.Thread):
         try:
             if self.kind == "pdf":
                 load_pdf(self.path, self)
+            elif self.kind == "xlsx":
+                load_xlsx(self.path, self)
+            elif self.kind == "csv":
+                load_csv(self.path, self)
             else:
                 DocxReader(self.path, self).run()
         except DocError as e:

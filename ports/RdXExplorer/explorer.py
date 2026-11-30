@@ -18,6 +18,7 @@ import traceback
 from ctypes import (byref, c_char_p, c_int, c_int64, c_size_t, c_uint, c_uint8,
                     c_uint32, c_void_p, POINTER)
 
+VERSION = "1.0.0-beta.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -129,9 +130,10 @@ def archive_stem(filename):
     return os.path.splitext(filename)[0] or filename
 
 
-TEXT_EXTS = (".txt", ".log", ".md", ".json", ".xml", ".cfg", ".ini", ".conf", ".sh", ".py", ".csv",
+TEXT_EXTS = (".txt", ".log", ".md", ".json", ".xml", ".cfg", ".ini", ".conf", ".sh", ".py",
              ".srt", ".yml", ".yaml", ".nfo", ".lst", ".m3u", ".cue")
-DOC_EXTS = (".pdf", ".docx") + TEXT_EXTS
+SHEET_EXTS = (".xlsx", ".csv", ".tsv")
+DOC_EXTS = (".pdf", ".docx") + SHEET_EXTS + TEXT_EXTS
 SYS_NAMES = {"system volume information", "$recycle.bin", "lost+found", "thumbs.db", "desktop.ini",
              "ntuser.dat", "found.000", "$rmmetadata", "pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 SHOW_ALL = True
@@ -442,6 +444,7 @@ DEST_MODES = [("Ao lado, em subpasta com o nome", False, True),
 
 EXT_STYLE = {
     "pdf": ("PDF", (229, 57, 53)), "docx": ("DOC", (25, 118, 210)),
+    "xlsx": ("XLS", (46, 125, 50)), "csv": ("CSV", (46, 125, 50)), "tsv": ("TSV", (46, 125, 50)),
     "zip": ("ZIP", (251, 140, 0)), "cbz": ("CBZ", (251, 140, 0)),
     "7z": ("7Z", (0, 150, 136)),
     "rar": ("RAR", (142, 36, 170)), "cbr": ("CBR", (142, 36, 170)),
@@ -764,7 +767,7 @@ ROWH = {"mode": 46, "folder": 46, "delete": 40, "view": 40, "go": 46}
 
 def main():
     global W, H, SORT_MODE, SHOW_ALL
-    log("=== iniciando RdX Explorer ===")
+    log("=== iniciando RdX Explorer v%s ===" % VERSION)
     if rdx_docs is not None:
         rdx_docs.LOGGER = log
     elif IMPORT_ERR:
@@ -1629,6 +1632,7 @@ def main():
     def draw_options():
         rows = opt_rows()
         x, y, w, h = dialog("Opções", BLUE, 44 + len(rows) * 46 + 50, w=560)
+        draw_text_r("v" + VERSION, x + w - 16, y + 12, 16, WHITE)
         for i, (k, lbl, val) in enumerate(rows):
             ry = y + 52 + i * 46
             if i == orow:
@@ -2008,6 +2012,20 @@ def main():
         elif t == "sep":
             r["seps"].append(len(L))
             L.append(("sep", bi, b.get("text", ""), fs + 18))
+        elif t == "cols":
+            r["cw"] = b.get("w", [])
+        elif t == "row":
+            cells = b.get("cells", [])
+            cwpx = int(wwidth("0", fs, 0) * 1.18)
+            widths, xs, x_ = [], [], 0
+            for i_ in range(len(cells)):
+                n_ = r["cw"][i_] if i_ < len(r["cw"]) else 8
+                wpx = min(32, max(3, n_)) * cwpx + 14
+                xs.append(x_)
+                widths.append(wpx)
+                x_ += wpx
+            r["maxw"] = max(r["maxw"], x_)
+            L.append(("row", bi, cells, b.get("num", []), xs, widths, fs, bool(b.get("hdr")), int(fs * 1.35) + 5))
         else:
             size = max(10, int(fs * b.get("scale", 1.0)))
             ind = int(min(max(0, b.get("indent", 0)), wrapw // 3))
@@ -2042,6 +2060,9 @@ def main():
 
     def rd_line_h(ln):
         return ln[2] if ln[0] == "sp" else (ln[3] if ln[0] == "sep" else ln[8])
+
+    def rd_is_sheet():
+        return rd["loader"] is not None and rd["loader"].kind in ("xlsx", "csv")
 
     def rd_view_h():
         return RD_BOT - RD_TOP
@@ -2102,7 +2123,7 @@ def main():
     def rd_open(path):
         nonlocal rd, state
         r = {"path": path, "loader": None, "lines": [], "first": [], "seps": [], "nb": 0,
-             "top": 0, "goto": rd_cfg["pos"].get(path), "err": ""}
+             "top": 0, "goto": rd_cfg["pos"].get(path), "err": "", "cw": [], "hx": 0, "maxw": 0}
         if path.lower().endswith(TEXT_EXTS):
             r["loader"] = TextLoader(path)
             r["loader"].start()
@@ -2130,6 +2151,7 @@ def main():
         bi = L[r["top"]][1] if L and r["top"] < len(L) else 0
         r["lines"], r["first"], r["seps"], r["nb"] = [], [], [], 0
         r["goto"] = None
+        r["cw"], r["maxw"] = [], 0
         rd_layout(until_bi=bi)
         r["top"] = r["first"][bi] if bi < len(r["first"]) else 0
 
@@ -2146,15 +2168,15 @@ def main():
         L = r["lines"]
         info = ""
         if ld is not None:
-            if not ld.done and ld.kind == "pdf" and ld.pages:
+            if not ld.done and ld.pages:
                 info = "Carregando %d/%d" % (ld.page_done, ld.pages)
             elif not ld.done:
                 info = "Carregando..."
             elif L:
-                if ld.kind == "pdf" and r["seps"]:
+                if ld.kind in ("pdf", "xlsx") and r["seps"]:
                     import bisect
                     pg = bisect.bisect_right(r["seps"], r["top"])
-                    info = "Pág %d/%d" % (max(1, pg), len(r["seps"]))
+                    info = "%s %d/%d" % ("Pág" if ld.kind == "pdf" else "Aba", max(1, pg), len(r["seps"]))
                 else:
                     info = "%d%%" % min(100, (r["top"] * 100) // max(1, len(L) - 1))
         if info:
@@ -2179,6 +2201,25 @@ def main():
                     tw = text_w(ln[2], 13)
                     rect(W // 2 - tw // 2 - 8, y + h // 2 - 9, tw + 16, 18, bg)
                     draw_text(ln[2], W // 2, y + h // 2 - 8, 13, dim, center=True)
+            elif ln[0] == "row":
+                _k, _bi, cells, nums, xs, widths, size, hdr, _h = ln
+                if hdr:
+                    rect(0, y, W, h, dim, 45)
+                rect(0, y + h - 1, W, 1, dim, 60)
+                for i_, cell in enumerate(cells):
+                    x_ = RD_PAD - r["hx"] + xs[i_]
+                    if x_ + widths[i_] < 0 or x_ > W:
+                        continue
+                    if i_ > 0:
+                        rect(x_ - 7, y, 1, h, dim, 50)
+                    if not cell:
+                        continue
+                    cwid = widths[i_] - 14
+                    st_ = 1 if hdr else 0
+                    tx = x_
+                    if i_ < len(nums) and nums[i_] and not hdr:
+                        tx = x_ + cwid - min(cwid, text_w(cell, size, st_))
+                    draw_text(cell, tx, y + 3, size, fg, cwid, style=st_)
             elif ln[0] == "t":
                 _k, _bi, segs, size, align, ind, width, lab, _h = ln
                 x0 = RD_PAD + ind
@@ -2203,12 +2244,19 @@ def main():
             ty = RD_TOP + (tr - th) * r["top"] // max(1, len(L) - 1)
             rect(W - 5, RD_TOP, 3, tr, dim, 60)
             rect(W - 5, ty, 3, th, BLUE)
-        footer(reader_hints)
+        footer(reader_hints_sheet if rd_is_sheet() else reader_hints)
 
     reader_hints = [("◄ ► L R", "Página"), ("X Y", "Fonte"), ("A", "Tema"), ("START", "Topo/Fim"), ("B", "Fechar")]
 
+    reader_hints_sheet = [("◄ ►", "Colunas"), ("L R", "Página"), ("X Y", "Fonte"), ("A", "Tema"),
+                          ("START", "Topo/Fim"), ("B", "Fechar")]
+
     def reader_input(act):
         r = rd
+        if rd_is_sheet() and act in ("left", "right"):
+            mx = max(0, r["maxw"] - (W - 2 * RD_PAD) + 20)
+            r["hx"] = min(mx, max(0, r["hx"] + (110 if act == "right" else -110)))
+            return
         if act == "up":
             rd_scroll(-3)
         elif act == "down":
