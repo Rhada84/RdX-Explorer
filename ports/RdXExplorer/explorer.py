@@ -10,15 +10,18 @@ import errno
 import json
 import os
 import shutil
+import re
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from ctypes import (byref, c_char_p, c_int, c_int64, c_size_t, c_uint, c_uint8,
                     c_uint32, c_void_p, POINTER)
 
-VERSION = "1.0.0-beta.1"
+VERSION = "1.0.0-beta.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -28,6 +31,30 @@ try:
 except Exception as _e:          # sem o leitor, o resto do app continua funcionando
     rdx_docs = None
     IMPORT_ERR = str(_e)
+try:
+    import rdx_web
+    import rdx_qr
+    WEB_ERR = ""
+except Exception as _e:          # sem o painel web o resto do app continua funcionando
+    rdx_web = rdx_qr = None
+    WEB_ERR = str(_e)
+try:
+    from rdx_i18n import T, set_lang, get_lang, detect_lang, LANGS, LANG_NAMES
+except Exception:                # sem o módulo de traduções o app continua em português
+    LANGS = ["pt"]
+    LANG_NAMES = {"pt": "Português (BR)"}
+
+    def T(s):
+        return s
+
+    def set_lang(code):
+        pass
+
+    def get_lang():
+        return "pt"
+
+    def detect_lang():
+        return "pt"
 CONFIG = os.path.join(HERE, "botoes.json")              # perfis que vêm no pacote
 USER_CONFIG = os.path.join(HERE, "botoes_usuario.json")  # perfis calibrados neste aparelho
 SCREEN = os.path.join(HERE, "tela.txt")                  # opcional: "854x480" pede esse modo de vídeo
@@ -103,6 +130,11 @@ def arc():
     L.archive_filter_bytes.restype = c_int64
     L.archive_error_string.argtypes = [c_void_p]
     L.archive_error_string.restype = c_char_p
+    if hasattr(L, "archive_read_add_passphrase"):          # libarchive 3.2 ou mais nova
+        L.archive_read_add_passphrase.argtypes = [c_void_p, c_char_p]
+    if hasattr(L, "archive_entry_is_encrypted"):
+        L.archive_entry_is_encrypted.argtypes = [c_void_p]
+        L.archive_entry_is_encrypted.restype = c_int
     _arc = L
     return L
 
@@ -160,12 +192,68 @@ def is_archive(filename):
     return any(low.endswith(e) for e in ARCHIVE_EXTS)
 
 
+def is_pw_error(txt):
+    low = txt.lower()
+    return "assphrase" in low or "ncrypt" in low or "assword" in low
+
+
+def is_7z_rar(path):
+    low = path.lower()
+    if low.endswith((".7z", ".rar")):
+        return True
+    try:
+        with open(path, "rb") as f:
+            h = f.read(8)
+        return h.startswith(b"7z\xbc\xaf\x27\x1c") or h.startswith(b"Rar!")
+    except OSError:
+        return False
+
+
+def find_7z():
+    """Caminho do 7-Zip (7zz) que acompanha o app em bin/, ou o do sistema se houver."""
+    cands = [os.path.join(HERE, "bin", "7zz")]
+    for n in ("7zz", "7zzs", "7z", "7za"):
+        w = shutil.which(n)
+        if w:
+            cands.append(w)
+    for c in cands:
+        if os.path.isfile(c):
+            if not os.access(c, os.X_OK):
+                try:
+                    os.chmod(c, 0o755)
+                except OSError:
+                    pass
+            if os.access(c, os.X_OK):
+                return c
+    return None
+
+
+class Need7z(Exception):
+    """O libarchive não consegue abrir (7z/RAR com senha): quem resolve é o 7-Zip."""
+
+
+WRONG_PW = ("wrong password", "data error in encrypted", "crc failed in encrypted",
+            "cannot open encrypted archive")
+
+
+def add_passphrases(L, a, pws):
+    """Entrega as senhas conhecidas ao libarchive; ele tenta uma por uma em cada item."""
+    if not pws or not hasattr(L, "archive_read_add_passphrase"):
+        return
+    for p in pws:
+        try:
+            L.archive_read_add_passphrase(a, p.encode("utf-8"))
+        except Exception:
+            pass
+
+
 class ExtractJob(threading.Thread):
-    def __init__(self, path, dest):
+    def __init__(self, path, dest, passwords=None):
         super().__init__(daemon=True)
         self.path = path
         self.dest = dest
-        self.status = "run"   # run | ok | err
+        self.passwords = list(passwords or [])
+        self.status = "run"   # run | ok | err | needpw
         self.cur = ""
         self.files = 0
         self.pct = 0
@@ -173,7 +261,163 @@ class ExtractJob(threading.Thread):
         self.msg = ""
         self.cancel = False
 
+    def _pw_check(self, L, a):
+        """True se o libarchive pediu senha (ou recusou a que foi dada). Se o formato não
+        decifra de jeito nenhum (7z/RAR), levanta um erro claro."""
+        e = L.archive_error_string(a)
+        txt = e.decode("utf-8", "replace") if e else ""
+        low = txt.lower()
+        if "passphrase required" in low or "incorrect passphrase" in low:
+            self.status = "needpw"
+            return True
+        if is_pw_error(txt):
+            raise Need7z()
+        return False
+
     def run(self):
+        try:
+            self._run_lib()
+        except Need7z:
+            self._run_7zz()
+            return
+        # 7z/RAR que o libarchive não conseguiu (senha, cabeçalho cifrado, método não suportado):
+        # tenta o 7-Zip embutido antes de desistir
+        if self.status == "err" and not self.cancel and is_7z_rar(self.path) and find_7z():
+            log("libarchive falhou (%s); tentando o 7-Zip" % self.msg)
+            self.status, self.msg, self.files, self.pct, self.warns = "run", "", 0, 0, 0
+            self._run_7zz()
+
+    def _run_7zz(self):
+        """7z/RAR com senha: usa o 7-Zip embutido. Extrai numa pasta temporária ao lado do
+        destino; só se a senha servir o conteúdo é movido para o destino (sem lixo se errar)."""
+        self.files = 0
+        self.pct = 0
+        try:
+            exe = find_7z()
+            if not exe:
+                raise RuntimeError(T("7-Zip não encontrado (pasta bin)"))
+            stage = self.dest.rstrip("/") + ".rdx-tmp"
+            # sem senha conhecida testa uma senha qualquer: se o arquivo for cifrado o 7-Zip
+            # responde "wrong password" (e o app pede a senha); se não for, ele extrai normalmente
+            for pw in (self.passwords or ["rdx-sem-senha"]):
+                if self.cancel:
+                    self.status, self.msg = "err", T("Cancelado")
+                    return
+                shutil.rmtree(stage, ignore_errors=True)
+                os.makedirs(stage, exist_ok=True)
+                rc, out = self._call_7zz(exe, pw, stage)
+                if self.cancel:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    self.status, self.msg = "err", T("Cancelado")
+                    return
+                low = out.lower()
+                if rc in (0, 1) and not any(k in low for k in WRONG_PW):
+                    self._commit_stage(stage)
+                    self.pct = 100
+                    self.status = "ok"
+                    if rc == 1:
+                        self.warns += 1
+                    return
+                shutil.rmtree(stage, ignore_errors=True)
+                if any(k in low for k in WRONG_PW):
+                    continue                      # senha errada: tenta a próxima conhecida
+                log("7zz rc=%s: %s" % (rc, out[-400:]))
+                raise RuntimeError(T("Erro ao extrair") + " (7-Zip %s)" % rc)
+            self.status = "needpw"
+            self.files = 0
+        except Exception as e:  # noqa
+            self.status = "err"
+            self.msg = str(e) or e.__class__.__name__
+            log("ERRO 7zz: " + traceback.format_exc())
+        finally:
+            if self.status == "needpw":
+                try:
+                    os.rmdir(self.dest)           # pasta criada vazia; não deixa para trás
+                except OSError:
+                    pass
+
+    def _call_7zz(self, exe, pw, stage):
+        env = dict(os.environ)
+        env.setdefault("LC_ALL", "C.UTF-8")
+        args = [exe, "x", "-y", "-aoa", "-bb1", "-bsp1", "-bse1", "-bso1", "-p" + pw,
+                "-o" + stage, "--", self.path]
+        try:
+            pr = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, env=env)
+        except PermissionError:
+            # cartão montado sem permissão de executar: roda uma cópia em /tmp
+            try:
+                tmp = os.path.join(tempfile.gettempdir(), "rdx-7zz")
+                shutil.copyfile(exe, tmp)
+                os.chmod(tmp, 0o755)
+                args[0] = tmp
+                pr = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, env=env)
+            except OSError as e:
+                raise RuntimeError(T("7-Zip não pôde ser executado") + ": " + str(e))
+        except OSError as e:
+            raise RuntimeError(T("7-Zip não pôde ser executado") + ": " + str(e))
+        buf = b""
+        tail = b""
+        n = 0
+        try:
+            while True:
+                if self.cancel:
+                    pr.kill()
+                    break
+                chunk = os.read(pr.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                tail = (tail + chunk)[-3000:]
+                buf += chunk
+                parts = re.split(rb"[\r\n\x08]+", buf)
+                buf = parts.pop()
+                for ln in parts:
+                    m = re.match(rb"\s*(\d+)%(?:\s+\d+)?(?:\s+-\s+(.*))?$", ln)
+                    if m:
+                        self.pct = min(99, int(m.group(1)))
+                        if m.group(2):
+                            self.cur = m.group(2).decode("utf-8", "replace")
+                    elif ln.startswith((b"- ", b"T ")):
+                        n += 1
+                        self.cur = ln[2:].decode("utf-8", "replace")
+                        self.files = n
+        finally:
+            try:
+                pr.stdout.close()
+            except Exception:
+                pass
+            rc = pr.wait()
+        return rc, tail.decode("utf-8", "replace")
+
+    def _commit_stage(self, stage):
+        """Move o que o 7-Zip extraiu para o destino (juntando pastas), descartando links
+        que apontem para fora."""
+        root = os.path.realpath(stage)
+        count = 0
+        for dp, dn, fn in os.walk(stage):
+            for f in list(fn) + list(dn):
+                fp = os.path.join(dp, f)
+                if os.path.islink(fp):
+                    t = os.path.realpath(fp)
+                    if not (t == root or t.startswith(root + os.sep)):
+                        os.remove(fp)
+                        self.warns += 1
+        os.makedirs(self.dest, exist_ok=True)
+        for dp, dn, fn in os.walk(stage):
+            rel = os.path.relpath(dp, stage)
+            out = self.dest if rel == "." else os.path.join(self.dest, rel)
+            os.makedirs(out, exist_ok=True)
+            for f in fn:
+                dst = os.path.join(out, f)
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    shutil.rmtree(dst)
+                shutil.move(os.path.join(dp, f), dst)
+                count += 1
+        shutil.rmtree(stage, ignore_errors=True)
+        self.files = count
+
+    def _run_lib(self):
         a = None
         L = None
         try:
@@ -183,20 +427,25 @@ class ExtractJob(threading.Thread):
             a = L.archive_read_new()
             L.archive_read_support_filter_all(a)
             L.archive_read_support_format_all(a)
+            add_passphrases(L, a, self.passwords)
             r = L.archive_read_open_filename(a, os.fsencode(self.path), 65536)
             if r != A_OK:
-                raise RuntimeError(self._err(L, a, "Não consegui abrir o arquivo"))
+                if self._pw_check(L, a):
+                    return
+                raise RuntimeError(self._err(L, a, T("Não consegui abrir o arquivo")))
             entry = c_void_p()
             last_err = ""
             while True:
                 if self.cancel:
-                    self.status, self.msg = "err", "Cancelado"
+                    self.status, self.msg = "err", T("Cancelado")
                     return
                 r = L.archive_read_next_header(a, byref(entry))
                 if r == A_EOF:
                     break
                 if r < A_WARN:
-                    raise RuntimeError(self._err(L, a, "Arquivo danificado ou formato não suportado"))
+                    if self._pw_check(L, a):
+                        return
+                    raise RuntimeError(self._err(L, a, T("Arquivo danificado ou formato não suportado")))
                 raw = L.archive_entry_pathname(entry)
                 if raw is None:
                     continue
@@ -216,9 +465,22 @@ class ExtractJob(threading.Thread):
                     self.files += 1
                     if r == A_WARN:
                         self.warns += 1
-                elif r <= A_FATAL:
-                    raise RuntimeError(self._err(L, a, "Erro ao extrair"))
                 else:
+                    try:
+                        need_pw = self._pw_check(L, a)
+                    except Need7z:
+                        need_pw = None
+                    if need_pw is None or need_pw:
+                        try:                      # o libarchive deixa um arquivo vazio/lixo do item que falhou
+                            if os.path.isfile(full):
+                                os.remove(full)
+                        except OSError:
+                            pass
+                        if need_pw is None:
+                            raise Need7z()
+                        return
+                    if r <= A_FATAL:
+                        raise RuntimeError(self._err(L, a, T("Erro ao extrair")))
                     self.warns += 1
                     last_err = self._err(L, a, "")
                     log("falha em %s: %s" % (rel, last_err))
@@ -227,6 +489,8 @@ class ExtractJob(threading.Thread):
             self.status = "ok"
             if self.files == 0 and last_err:
                 self.status, self.msg = "err", last_err
+        except Need7z:
+            raise
         except Exception as e:  # noqa
             self.status = "err"
             self.msg = str(e) or e.__class__.__name__
@@ -243,13 +507,15 @@ class ExtractJob(threading.Thread):
     def _err(L, a, default):
         e = L.archive_error_string(a)
         txt = e.decode("utf-8", "replace") if e else default
-        if "assphrase" in txt or "ncrypted" in txt:
-            return "Arquivo com senha (ainda não suportado)"
+        if is_pw_error(txt):
+            return T("Arquivo protegido por senha")
         return txt or default
 
 
 class BatchJob(threading.Thread):
-    """Extrai uma lista de (arquivo, destino) em sequência, uma de cada vez."""
+    """Extrai uma lista de (arquivo, destino) em sequência, uma de cada vez.
+    Se um arquivo pedir senha, `ask` é preenchido e a thread espera a interface responder
+    (answer). Senhas que funcionaram são reaproveitadas nos próximos arquivos do lote."""
 
     def __init__(self, jobs, delete_after):
         super().__init__(daemon=True)
@@ -262,12 +528,53 @@ class BatchJob(threading.Thread):
         self.deleted = 0
         self.status = "run"      # run | done
         self.cancel = False
+        self.good_pw = []        # senhas que já funcionaram neste lote
+        self.ask = None          # {"name": ..., "wrong": bool} enquanto espera uma senha
+        self.pw_answer = None
+        self.pw_event = threading.Event()
 
     def request_cancel(self):
         self.cancel = True
         j = self.cur
         if j is not None:
             j.cancel = True
+        self.pw_answer = None
+        self.pw_event.set()
+
+    def answer(self, pw):
+        """Chamado pela interface: a senha digitada, ou None para pular este arquivo."""
+        self.pw_answer = pw
+        self.ask = None
+        self.pw_event.set()
+
+    def _extract(self, path, dest):
+        typed = []
+        while True:
+            j = ExtractJob(path, dest, typed + self.good_pw)
+            self.cur = j
+            j.run()          # roda aqui mesmo, sem nova thread
+            if j.status != "needpw":
+                break
+            if self.cancel:
+                j.status, j.msg = "err", T("Cancelado")
+                break
+            self.pw_event.clear()
+            self.pw_answer = None
+            self.ask = {"name": os.path.basename(path), "wrong": bool(typed)}
+            self.pw_event.wait()
+            pw = self.pw_answer
+            if pw is None or self.cancel:
+                j.status, j.msg = "err", T("Cancelado") if self.cancel else T("Senha não informada")
+                if j.files == 0:                  # não deixa pasta vazia para trás
+                    try:
+                        os.rmdir(dest)
+                    except OSError:
+                        pass
+                break
+            typed = [pw]
+        if j.status == "ok" and typed and typed[0] not in self.good_pw:
+            self.good_pw.insert(0, typed[0])
+        return j
 
     def run(self):
         try:
@@ -275,9 +582,7 @@ class BatchJob(threading.Thread):
                 if self.cancel:
                     break
                 self.idx = i
-                j = ExtractJob(path, dest)
-                self.cur = j
-                j.run()          # roda aqui mesmo, sem nova thread
+                j = self._extract(path, dest)
                 res = {"path": path, "dest": dest, "status": j.status, "files": j.files,
                        "warns": j.warns, "msg": j.msg, "deleted": False}
                 # só apaga o original se tudo foi extraído sem nenhum item ignorado
@@ -287,7 +592,7 @@ class BatchJob(threading.Thread):
                         res["deleted"] = True
                         self.deleted += 1
                     except OSError as ex:
-                        res["msg"] = "Não consegui apagar o original"
+                        res["msg"] = T("Não consegui apagar o original")
                         log("remover %s: %s" % (path, ex))
                 self.results.append(res)
         except Exception:
@@ -309,6 +614,7 @@ class ScanJob(threading.Thread):
         self.total = 0
         self.done = False
         self.msg = ""
+        self.encrypted = False
         self.cancel = False
 
     def run(self):
@@ -330,16 +636,26 @@ class ScanJob(threading.Thread):
             L.archive_read_support_filter_all(a)
             L.archive_read_support_format_all(a)
             if L.archive_read_open_filename(a, os.fsencode(path), 65536) != A_OK:
-                raise RuntimeError(ExtractJob._err(L, a, "Não consegui abrir o arquivo"))
+                e = L.archive_error_string(a)
+                if is_pw_error(e.decode("utf-8", "replace") if e else ""):
+                    self.encrypted = True         # cabeçalho cifrado: não dá para listar sem senha
+                    return
+                raise RuntimeError(ExtractJob._err(L, a, T("Não consegui abrir o arquivo")))
             entry = c_void_p()
             while not self.cancel:
                 r = L.archive_read_next_header(a, byref(entry))
                 if r == A_EOF:
                     break
                 if r < A_WARN:
-                    raise RuntimeError(ExtractJob._err(L, a, "Arquivo danificado ou formato não suportado"))
+                    e = L.archive_error_string(a)
+                    if is_pw_error(e.decode("utf-8", "replace") if e else ""):
+                        self.encrypted = True
+                        return
+                    raise RuntimeError(ExtractJob._err(L, a, T("Arquivo danificado ou formato não suportado")))
                 raw = L.archive_entry_pathname(entry)
                 name = safe_rel(os.fsdecode(raw)) if raw else None
+                if hasattr(L, "archive_entry_is_encrypted") and L.archive_entry_is_encrypted(entry):
+                    self.encrypted = True
                 if name:
                     isdir = (L.archive_entry_filetype(entry) & S_IFMT) == S_IFDIR
                     size = L.archive_entry_size(entry) if L.archive_entry_size_is_set(entry) else 0
@@ -431,7 +747,7 @@ KEYMAP = {K_UP: "up", K_DOWN: "down", K_LEFT: "left", K_RIGHT: "right",
 CALIB_STEPS = [("up", "CIMA"), ("down", "BAIXO"), ("left", "ESQUERDA"),
                ("right", "DIREITA"), ("a", "A (confirmar)"),
                ("b", "B (voltar)"), ("start", "START (menu)"),
-               ("x", "X (marcar arquivos)"), ("y", "Y (ordenar)"), ("select", "SELECT"),
+               ("x", "X (marcar arquivos)"), ("y", "Y (arquivo)"), ("select", "SELECT"),
                ("l", "L (página acima)"), ("r", "R (página abaixo)"),
                ("ah", "ANALÓG. ESQUERDA"), ("av", "ANALÓG. CIMA")]
 CALIB_OPT = ("y", "select", "l", "r", "ah", "av")      # passos que dá para pular
@@ -540,11 +856,11 @@ class TextLoader(threading.Thread):
                 else:
                     self.blocks.append({"t": "sp"})
             if len(data) >= 3000000:
-                self.blocks.append({"t": "sep", "text": "(arquivo cortado em 3 MB)"})
+                self.blocks.append({"t": "sep", "text": T("(arquivo cortado em 3 MB)")})
             if not self.blocks:
-                self.msg = "Arquivo vazio"
+                self.msg = T("Arquivo vazio")
         except OSError as ex:
-            self.msg = "Não consegui abrir: %s" % ex.strerror
+            self.msg = T("Não consegui abrir: %s") % ex.strerror
         finally:
             self.done = True
 
@@ -656,7 +972,7 @@ class FileOp(threading.Thread):
                         self.errors.append("%s: %s" % (self.cur, ex.strerror or ex))
                     self.done += 1
             else:
-                self.cur = "Calculando..."
+                self.cur = T("Calculando...")
                 sizes = {p: tree_size(p) for p in self.items}
                 self.total = max(1, sum(sizes.values()))
                 for src in self.items:
@@ -666,9 +982,9 @@ class FileOp(threading.Thread):
                     self.cur = name
                     try:
                         if not os.path.lexists(src):
-                            raise OSError(errno.ENOENT, "não existe mais")
+                            raise OSError(errno.ENOENT, T("não existe mais"))
                         if os.path.isdir(src) and (self.dest == src or self.dest.startswith(src.rstrip("/") + "/")):
-                            raise OSError(errno.EINVAL, "não dá para colocar a pasta dentro dela mesma")
+                            raise OSError(errno.EINVAL, T("não dá para colocar a pasta dentro dela mesma"))
                         if self.move and os.path.dirname(src.rstrip("/")) == self.dest.rstrip("/"):
                             self.done += sizes[src]
                             continue
@@ -693,7 +1009,7 @@ class FileOp(threading.Thread):
                     except OSError as ex:
                         self.errors.append("%s: %s" % (name, ex.strerror or ex))
         except Exception as ex:       # noqa
-            self.errors.append("erro: %s" % ex)
+            self.errors.append(T("erro: %s") % ex)
             log("FileOp: " + traceback.format_exc())
         finally:
             self.status = "done"
@@ -709,7 +1025,7 @@ class FileOp(threading.Thread):
 
 def free_text(path):
     f = nearest_free(path)
-    return ("Livre: " + human(f)) if f is not None else ""
+    return (T("Livre: ") + human(f)) if f is not None else ""
 
 
 def dest_for(path, mode, other_dir):
@@ -1015,6 +1331,7 @@ def main():
         return x + kw + 6 + text_w(label, fs) + gap
 
     def footer(hints):
+        hints = [(k, T(l)) for k, l in hints]
         rect(0, H - 36, W, 36, FOOT)
         rect(0, H - 36, W, 1, SEP)
         # se não couber na largura da tela, reduz a letra e os espaços
@@ -1145,11 +1462,12 @@ def main():
     apply_theme(o_.get("tema", "claro"))
     SORT_MODE = o_.get("ordem", 0) if o_.get("ordem", 0) in (0, 1, 2) else 0
     SHOW_ALL = bool(o_.get("todos", True))
+    set_lang(o_["lang"] if o_.get("lang") in LANGS else detect_lang())
 
     def save_opts():
         try:
             with open(OPTS, "w", encoding="utf-8") as f:
-                json.dump({"tema": THEME, "ordem": SORT_MODE, "todos": SHOW_ALL}, f)
+                json.dump({"tema": THEME, "ordem": SORT_MODE, "todos": SHOW_ALL, "lang": get_lang()}, f)
         except OSError as ex:
             log("opcoes.json: %s" % ex)
 
@@ -1224,6 +1542,30 @@ def main():
     dlg = {}
     csel = ctop = 0            # cursor da tela de conteúdo
     mrow = 0                   # cursor do menu
+    web = None                 # painel web (rdx_web.Panel) enquanto a tela estiver aberta
+    web_qr = {"url": None, "m": None}
+
+    def web_open():
+        nonlocal web, state
+        if rdx_web is None or rdx_qr is None:
+            show_msg(T("Painel web indisponível"), [WEB_ERR[:60] or "rdx_web"], RED)
+            return
+        root_ = "/roms" if os.path.isdir("/roms") else os.path.expanduser("~")
+        web = rdx_web.Panel(root_, get_lang())
+        if not web.start():
+            show_msg(T("Não foi possível iniciar o painel web"), [web.error[:60]], RED)
+            web = None
+            return
+        web_qr["url"] = None
+        state = "web"
+
+    def web_close():
+        nonlocal web, state
+        if web is not None:
+            web.stop()
+            web = None
+        state = "browse"
+        refresh()
 
     def clamp_view(n_items, s, t, rows):
         if s < t:
@@ -1286,15 +1628,21 @@ def main():
     def menu_rows():
         n = len([p for p in marked if is_archive(p) and os.path.isfile(p)])
         cur_file = bool(items) and items[sel][1] in ("file", "doc", "other", "dir")
-        return [("Extrair arquivos marcados (%d)" % n, "extract", n > 0),
-                ("Marcar todos os itens desta pasta", "markall", any(i[1] in ("file", "doc", "other", "dir") for i in items)),
-                ("Desmarcar tudo", "clear", bool(marked)),
-                ("Marcar / desmarcar o item selecionado", "toggle", cur_file),
-                ("Opções  (tela, botões, tema)", "options", True),
-                ("Sair  (START + SELECT)", "exit", True)]
+        return [(T("Extrair arquivos marcados (%d)") % n, "extract", n > 0),
+                (T("Marcar todos os itens desta pasta"), "markall", any(i[1] in ("file", "doc", "other", "dir") for i in items)),
+                (T("Desmarcar tudo"), "clear", bool(marked)),
+                (T("Marcar / desmarcar o item selecionado"), "toggle", cur_file),
+                (T("Painel web  (celular via QR Code)"), "web", True),
+                (T("Opções  (tela, botões, tema, idioma)"), "options", True),
+                (T("Sair  (START + SELECT)"), "exit", True)]
 
     # ---------------- operações com arquivos (Y) ----------------
-    KB_ROWS = ["1234567890", "qwertyuiop", "asdfghjklç", "zxcvbnm.-_", "áéíóúãõâêô", "()[]+&'!#,"]
+    def kb_rows():
+        lg = get_lang()
+        r3 = {"pt": "asdfghjklç", "es": "asdfghjklñ"}.get(lg, "asdfghjkl;")
+        r5 = "áéíóúü¿¡:;" if lg == "es" else "áéíóúãõâêô"
+        return ["1234567890", "qwertyuiop", r3, "zxcvbnm.-_", r5, "()[]+&'!#,"]
+
     KB_ACTS = ["Maiús.", "Espaço", "Apagar", "OK", "Cancelar"]
 
     def refresh(select=None):
@@ -1321,16 +1669,16 @@ def main():
     def ops_rows():
         t = targets()
         prot = any(protected(p) for p in t)
-        cnt = " (%d itens)" % len(t) if len(t) > 1 else ""
+        cnt = T(" (%d itens)") % len(t) if len(t) > 1 else ""
         pasta = ""
         if clip:
-            pasta = "  (%d, %s)" % (len(clip["paths"]), "copiar" if clip["mode"] == "copy" else "mover")
-        return [("copy", "Copiar" + cnt, bool(t)),
-                ("cut", "Recortar (mover)" + cnt, bool(t) and not prot),
-                ("paste", "Colar aqui" + pasta, bool(clip)),
-                ("rename", "Renomear", len(t) == 1 and not prot),
-                ("delete", "Excluir" + cnt, bool(t) and not prot),
-                ("mkdir", "Nova pasta", True)]
+            pasta = "  (%d, %s)" % (len(clip["paths"]), T("copiar") if clip["mode"] == "copy" else T("mover"))
+        return [("copy", T("Copiar") + cnt, bool(t)),
+                ("cut", T("Recortar (mover)") + cnt, bool(t) and not prot),
+                ("paste", T("Colar aqui") + pasta, bool(clip)),
+                ("rename", T("Renomear"), len(t) == 1 and not prot),
+                ("delete", T("Excluir") + cnt, bool(t) and not prot),
+                ("mkdir", T("Nova pasta"), True)]
 
     def open_ops():
         nonlocal state, oprow
@@ -1342,29 +1690,42 @@ def main():
         msgbox = {"title": title, "lines": lines, "color": color, "back": back}
         state = "msg"
 
-    def kb_open(title, text, cb):
+    def kb_open(title, text, cb, pw=False, cancel=None):
         nonlocal state, kb
-        kb = {"title": title, "text": text, "cur": len(text), "shift": False, "r": 1, "c": 0, "cb": cb}
+        kb = {"title": title, "text": text, "cur": len(text), "shift": False, "r": 1, "c": 0, "cb": cb,
+              "pw": pw, "show": False, "cancel": cancel}
         state = "kb"
+
+    def pw_submit(txt):
+        nonlocal state
+        if not txt:               # senha vazia: continua pedindo
+            return
+        job.answer(txt)
+        state = "working"
+
+    def pw_cancel():
+        nonlocal state
+        job.answer(None)
+        state = "working"
 
     def do_rename(txt):
         nonlocal state
         old = ren_target
         name = txt.strip()
         if not name or name in (".", "..") or "/" in name:
-            show_msg("Nome inválido", ["Use um nome sem barra (/)."], RED, "kb")
+            show_msg(T("Nome inválido"), [T("Use um nome sem barra (/).")], RED, "kb")
             return
         new = os.path.join(os.path.dirname(old), name)
         if new == old:
             state = "browse"
             return
         if os.path.lexists(new):
-            show_msg("Já existe", ["Já há um item com o nome \"%s\"." % name], RED, "kb")
+            show_msg(T("Já existe"), [T("Já há um item com o nome \"%s\".") % name], RED, "kb")
             return
         try:
             os.rename(old, new)
         except OSError as ex:
-            show_msg("Não consegui renomear", [str(ex.strerror or ex)], RED, "kb")
+            show_msg(T("Não consegui renomear"), [str(ex.strerror or ex)], RED, "kb")
             return
         if old in marked:
             marked.discard(old)
@@ -1376,16 +1737,16 @@ def main():
         nonlocal state
         name = txt.strip()
         if not name or name in (".", "..") or "/" in name:
-            show_msg("Nome inválido", ["Use um nome sem barra (/)."], RED, "kb")
+            show_msg(T("Nome inválido"), [T("Use um nome sem barra (/).")], RED, "kb")
             return
         new = os.path.join(cwd, name)
         if os.path.lexists(new):
-            show_msg("Já existe", ["Já há um item com o nome \"%s\"." % name], RED, "kb")
+            show_msg(T("Já existe"), [T("Já há um item com o nome \"%s\".") % name], RED, "kb")
             return
         try:
             os.mkdir(new)
         except OSError as ex:
-            show_msg("Não consegui criar a pasta", [str(ex.strerror or ex)], RED, "kb")
+            show_msg(T("Não consegui criar a pasta"), [str(ex.strerror or ex)], RED, "kb")
             return
         state = "browse"
         refresh(new)
@@ -1403,13 +1764,13 @@ def main():
             state = "fileop"
         elif k == "rename" and len(t) == 1:
             ren_target = t[0]
-            kb_open("Renomear", os.path.basename(t[0]), do_rename)
+            kb_open(T("Renomear"), os.path.basename(t[0]), do_rename)
         elif k == "delete" and t:
             del_items = t
             dsel = 0
             state = "delconf"
         elif k == "mkdir":
-            kb_open("Nova pasta", "", do_mkdir)
+            kb_open(T("Nova pasta"), "", do_mkdir)
         else:
             state = "browse"
 
@@ -1427,10 +1788,10 @@ def main():
         fo = None
         refresh()
         if errs or cancelled:
-            lines = (["Cancelado. Concluídos: %d" % n_ok] if cancelled else []) + errs[:4]
+            lines = ([T("Cancelado. Concluídos: %d") % n_ok] if cancelled else []) + errs[:4]
             if len(errs) > 4:
-                lines.append("... e mais %d" % (len(errs) - 4))
-            show_msg("Concluído com problemas" if errs else "Cancelado", lines, ORANGE)
+                lines.append(T("... e mais %d") % (len(errs) - 4))
+            show_msg(T("Concluído com problemas") if errs else T("Cancelado"), lines, ORANGE)
         else:
             state = "browse"
 
@@ -1461,6 +1822,9 @@ def main():
             kb["cur"] = min(len(t), cur + 1)
         elif act == "y":
             kb["shift"] = not kb["shift"]
+        elif act == "select":
+            if kb.get("pw"):
+                kb["show"] = not kb["show"]
         elif act == "x":
             if len(t) < 120:
                 kb["text"], kb["cur"] = t[:cur] + " " + t[cur:], cur + 1
@@ -1472,7 +1836,7 @@ def main():
             return
         elif act == "a":
             if r < 6:
-                ch = KB_ROWS[r][c]
+                ch = kb_rows()[r][c]
                 if kb["shift"]:
                     ch = ch.upper()
                 if len(t) < 120:
@@ -1489,14 +1853,17 @@ def main():
                 kb["cb"](kb["text"])
                 return
             else:
-                state = "browse"
+                if kb.get("cancel"):
+                    kb["cancel"]()
+                else:
+                    state = "browse"
                 return
         kb["r"], kb["c"] = r, c
 
     def draw_ops():
         rows = ops_rows()
         t = targets()
-        ttl = "Y · %s" % (os.path.basename(t[0]) if len(t) == 1 else "%d itens" % len(t) if t else "Pasta atual")
+        ttl = "Y · %s" % (os.path.basename(t[0]) if len(t) == 1 else T("%d itens") % len(t) if t else T("Pasta atual"))
         x, y, w, h = dialog(ttl, BLUE, 44 + len(rows) * 42 + 44, w=480)
         for i, (k, lbl, en) in enumerate(rows):
             ry = y + 52 + i * 42
@@ -1504,22 +1871,21 @@ def main():
                 rect(x + 8, ry, w - 16, 38, SEL)
                 rect(x + 8, ry, 4, 38, BLUE)
             draw_text(lbl, x + 24, ry + 8, 19, (RED if k == "delete" and en else TXT) if en else DISABLED, w - 48)
-        draw_text("Cima/Baixo escolher   A confirmar   B fechar", x + w // 2, y + h - 28, 14, TXT2, w - 20,
+        draw_text(T("Cima/Baixo escolher   A confirmar   B fechar"), x + w // 2, y + h - 28, 14, TXT2, w - 20,
                   center=True)
 
     def draw_delconf():
         names = [os.path.basename(p) for p in del_items]
-        x, y, w, h = dialog("Excluir?", RED, 270)
-        draw_text("%d item%s será%s excluído%s:" % (len(names), "" if len(names) == 1 else "s",
-                                                    "" if len(names) == 1 else "ão", "" if len(names) == 1 else "s"),
+        x, y, w, h = dialog(T("Excluir?"), RED, 270)
+        draw_text(T("%d item será excluído:" if len(names) == 1 else "%d itens serão excluídos:") % len(names),
                   x + 20, y + 58, 18, TXT)
         for i, nm in enumerate(names[:3]):
             draw_text(("▸ " if os.path.isdir(del_items[i]) else "• ") + nm, x + 28, y + 86 + i * 22, 16, TXT2, w - 56)
         if len(names) > 3:
-            draw_text("... e mais %d" % (len(names) - 3), x + 28, y + 152, 15, TXT2)
-        draw_text("Não dá para desfazer.", x + 20, y + 174, 16, RED)
+            draw_text(T("... e mais %d") % (len(names) - 3), x + 28, y + 152, 15, TXT2)
+        draw_text(T("Não dá para desfazer."), x + 20, y + 174, 16, RED)
         bw = (w - 60) // 2
-        for i, lbl in enumerate(("Cancelar", "Excluir")):
+        for i, lbl in enumerate((T("Cancelar"), T("Excluir"))):
             bx = x + 20 + i * (bw + 20)
             on = i == dsel
             col = (RED if i == 1 else BLUE) if on else BOX
@@ -1527,16 +1893,16 @@ def main():
             draw_text(lbl, bx + bw // 2, y + h - 48, 20, WHITE if on else TXT, center=True)
 
     def draw_fileop():
-        verbo = {"delete": "Excluindo...", "paste": "Movendo..." if fo.move else "Copiando..."}[fo.kind]
+        verbo = {"delete": T("Excluindo..."), "paste": T("Movendo...") if fo.move else T("Copiando...")}[fo.kind]
         x, y, w, h = dialog(verbo, BLUE, 210)
         draw_text(fo.cur, x + 20, y + 62, 18, TXT, w - 40)
         pct = 100.0 * fo.done / fo.total if fo.total else 0
         progress(x + 20, y + 100, w - 40, 22, pct)
         if fo.kind == "delete":
-            draw_text("%d de %d" % (min(fo.done, fo.total), fo.total), x + 20, y + 132, 16, TXT2)
+            draw_text(T("%d de %d") % (min(fo.done, fo.total), fo.total), x + 20, y + 132, 16, TXT2)
         else:
-            draw_text("%s de %s  (%d%%)" % (human(fo.done), human(fo.total), int(pct)), x + 20, y + 132, 16, TXT2)
-        draw_text("B cancelar", x + w // 2, y + h - 34, 15, TXT2, center=True)
+            draw_text(T("%s de %s  (%d%%)") % (human(fo.done), human(fo.total), int(pct)), x + 20, y + 132, 16, TXT2)
+        draw_text(T("B cancelar"), x + w // 2, y + h - 34, 15, TXT2, center=True)
 
     def draw_msg():
         n = len(msgbox["lines"])
@@ -1554,15 +1920,16 @@ def main():
         fx, fy, fw_ = x + 12, y + 52, w - 24
         rect(fx, fy, fw_, 40, BOX)
         rect(fx, fy + 38, fw_, 2, BLUE)
-        pre = kb["text"][:kb["cur"]]
-        post = kb["text"][kb["cur"]:]
+        shown_txt = kb["text"] if (not kb.get("pw") or kb.get("show")) else "*" * len(kb["text"])
+        pre = shown_txt[:kb["cur"]]
+        post = shown_txt[kb["cur"]:]
         pw = min(text_w(pre, 20), fw_ - 40)
         draw_text(pre, fx + 8, fy + 8, 20, TXT, fw_ - 40, left_cut=True)
         if int(time.time() * 2) % 2 == 0:
             rect(fx + 8 + pw + 1, fy + 6, 2, 28, BLUE)
         draw_text(post, fx + 8 + pw + 5, fy + 8, 20, TXT, max(10, fw_ - pw - 24))
         gy = fy + 50
-        for r_, row in enumerate(KB_ROWS):
+        for r_, row in enumerate(kb_rows()):
             for c_, chh in enumerate(row):
                 kx = x + 12 + c_ * kw
                 on = (kb["r"] == r_ and kb["c"] == c_)
@@ -1575,9 +1942,10 @@ def main():
             on = (kb["r"] == 6 and kb["c"] == c_)
             lit = c_ == 0 and kb["shift"]
             rect(kx, gy + 6 * 38, aw - 4, 34, BLUE if on else (BLUE_D if lit else BOX))
-            draw_text(lbl, kx + (aw - 4) // 2, gy + 6 * 38 + 6, 18, WHITE if (on or lit) else TXT, center=True)
-        draw_text("A digitar  B apagar  X espaço  Y maiúsc.  L R cursor  START ok", x + w // 2, y + h - 26, 13, TXT2,
-                  w - 20, center=True)
+            draw_text(T(lbl), kx + (aw - 4) // 2, gy + 6 * 38 + 6, 18, WHITE if (on or lit) else TXT, center=True)
+        draw_text(T("A digitar  B apagar  Y maiúsc.  L R cursor  SELECT mostrar  START ok") if kb.get("pw")
+                  else T("A digitar  B apagar  X espaço  Y maiúsc.  L R cursor  START ok"),
+                  x + w // 2, y + h - 26, 13, TXT2, w - 20, center=True)
 
     # ---------------- opções ----------------
     orow = 0
@@ -1609,12 +1977,13 @@ def main():
         save_opts()
 
     def opt_rows():
-        return [("tema", "Tema", "Dia (claro)" if THEME == "claro" else "Noite (escuro)"),
-                ("ordem", "Ordenar a lista por", SORT_NAMES[SORT_MODE]),
-                ("todos", "Mostrar todos os arquivos", "Sim" if SHOW_ALL else "Só compactados e docs"),
-                ("botoes", "Configurar botões", None),
-                ("tela", "Ajustar tela (resolução)", None),
-                ("voltar", "Voltar", None)]
+        return [("tema", T("Tema"), T("Dia (claro)") if THEME == "claro" else T("Noite (escuro)")),
+                ("ordem", T("Ordenar a lista por"), T(SORT_NAMES[SORT_MODE])),
+                ("todos", T("Mostrar todos os arquivos"), T("Sim") if SHOW_ALL else T("Só compactados e docs")),
+                ("idioma", T("Idioma"), LANG_NAMES.get(get_lang(), get_lang())),
+                ("botoes", T("Configurar botões"), None),
+                ("tela", T("Ajustar tela (resolução)"), None),
+                ("voltar", T("Voltar"), None)]
 
     def toggle_opt(k, d):
         if k == "tema":
@@ -1628,10 +1997,15 @@ def main():
             SHOW_ALL = not SHOW_ALL
             refresh()
             save_opts()
+        elif k == "idioma":
+            i_ = LANGS.index(get_lang()) if get_lang() in LANGS else 0
+            set_lang(LANGS[(i_ + d) % len(LANGS)])
+            refresh()                 # o "Livre: ..." do topo também muda de idioma
+            save_opts()
 
     def draw_options():
         rows = opt_rows()
-        x, y, w, h = dialog("Opções", BLUE, 44 + len(rows) * 46 + 50, w=560)
+        x, y, w, h = dialog(T("Opções"), BLUE, 44 + len(rows) * 46 + 50, w=560)
         draw_text_r("v" + VERSION, x + w - 16, y + 12, 16, WHITE)
         for i, (k, lbl, val) in enumerate(rows):
             ry = y + 52 + i * 46
@@ -1642,7 +2016,7 @@ def main():
             draw_text(lbl, x + 24, ry + 10, 19, TXT if en else DISABLED)
             if val is not None:
                 draw_text_r("◄  %s  ►" % val, x + w - 24, ry + 10, 19, BLUE_T)
-        draw_text("Cima/Baixo escolher   Esq/Dir ou A alterar   B voltar", x + w // 2, y + h - 28, 14, TXT2, w - 20,
+        draw_text(T("Cima/Baixo escolher   Esq/Dir ou A alterar   B voltar"), x + w // 2, y + h - 28, 14, TXT2, w - 20,
                   center=True)
 
     # ---------------- telas ----------------
@@ -1656,19 +2030,19 @@ def main():
             draw_text(free_txt, W - 14 - fw, 14, 15, WHITE)
         xr = W - 14 - fw - (24 if fw else 0)
         if marks and marked:
-            lbl = "%d marcado%s" % (len(marked), "" if len(marked) == 1 else "s")
+            lbl = T("%d marcado" if len(marked) == 1 else "%d marcados") % len(marked)
             draw_text_r(lbl, xr, 13, 16, YELLOW)
             xr -= text_w(lbl, 16) + 22
         if marks and clip:
-            draw_text_r(("Copiar " if clip["mode"] == "copy" else "Mover ") + str(len(clip["paths"])), xr, 13, 16,
+            draw_text_r((T("Copiar ") if clip["mode"] == "copy" else T("Mover ")) + str(len(clip["paths"])), xr, 13, 16,
                         (255, 204, 128))
         rect(0, PATH_Y, W, PATH_H, PATHBAR)
-        cnt = ("%d/%d" % (s + 1, len(its)) if its else "0") + "  ·  " + SORT_NAMES[SORT_MODE]
+        cnt = ("%d/%d" % (s + 1, len(its)) if its else "0") + "  ·  " + T(SORT_NAMES[SORT_MODE])
         cw = text_w(cnt, 14)
         draw_text(path, 12, PATH_Y + 4, 17, BLUE_T, W - 40 - cw, left_cut=True)
         draw_text(cnt, W - 12 - cw, PATH_Y + 6, 14, TXT2)
         if not its:
-            draw_text("Pasta vazia", W // 2, LIST_Y + 80, 20, TXT2, center=True)
+            draw_text(T("Pasta vazia"), W // 2, LIST_Y + 80, 20, TXT2, center=True)
         for i in range(t, min(len(its), t + ROWS)):
             label, kind, p, size, mtime = its[i]
             y = LIST_Y + (i - t) * ROW_H
@@ -1684,16 +2058,16 @@ def main():
             if kind == "up":
                 icon_up(ix, iy)
                 draw_text("..", 62, y + 3, 19, TXT)
-                draw_text("Subir um nível", 62, y + 27, 14, TXT2)
+                draw_text(T("Subir um nível"), 62, y + 27, 14, TXT2)
             elif kind == "use":
                 icon_folder(ix, iy, GREEN, (129, 199, 132))
-                draw_text("✓  Usar esta pasta", 62, y + 3, 19, GREEN)
+                draw_text(T("✓  Usar esta pasta"), 62, y + 3, 19, GREEN)
                 draw_text(p, 62, y + 27, 14, TXT2, W - 100, left_cut=True)
             elif kind == "dir":
                 icon_folder(ix, iy, YELLOW_B, YELLOW_F)
                 draw_text(label, 62, y + 3, 19, TXT, W - 100)
                 if marks:
-                    draw_text("Pasta  ·  " + fmt_date(mtime), 62, y + 27, 14, TXT2, W - 100)
+                    draw_text(T("Pasta  ·  ") + fmt_date(mtime), 62, y + 27, 14, TXT2, W - 100)
                 if is_marked:
                     draw_text("✓", W - 40, y + 8, 26, GREEN)
             else:
@@ -1715,9 +2089,9 @@ def main():
         sc = dlg["scan"]
         rect(0, 0, W, H, BG)
         rect(0, 0, W, HEAD_H, BLUE)
-        draw_text("Conteúdo do arquivo", 16, 9, 24, WHITE)
+        draw_text(T("Conteúdo do arquivo"), 16, 9, 24, WHITE)
         rect(0, PATH_Y, W, PATH_H, PATHBAR)
-        info = "%d itens  ·  %s%s" % (sc.items, human(sc.total), "" if sc.done else " …")
+        info = T("%d itens  ·  %s%s") % (sc.items, human(sc.total), "" if sc.done else " …")
         iw = text_w(info, 15)
         draw_text(os.path.basename(dlg["items"][0]), 12, PATH_Y + 4, 17, BLUE_T, W - 40 - iw)
         draw_text(info, W - 12 - iw, PATH_Y + 5, 15, TXT2)
@@ -1726,9 +2100,9 @@ def main():
             if sc.msg:
                 draw_text(sc.msg, W // 2, LIST_Y + 80, 18, RED, W - 60, center=True)
             elif not sc.done:
-                draw_text("Lendo o conteúdo...", W // 2, LIST_Y + 80, 20, TXT2, center=True)
+                draw_text(T("Lendo o conteúdo..."), W // 2, LIST_Y + 80, 20, TXT2, center=True)
             else:
-                draw_text("Arquivo vazio", W // 2, LIST_Y + 80, 20, TXT2, center=True)
+                draw_text(T("Arquivo vazio"), W // 2, LIST_Y + 80, 20, TXT2, center=True)
         for i in range(ctop, min(len(ents), ctop + CROWS)):
             name, size, isdir = ents[i]
             y = LIST_Y + (i - ctop) * CROW
@@ -1754,7 +2128,7 @@ def main():
         single = len(paths) == 1
         rows = dlg_rows()
         h = 164 + sum(ROWH[r] for r in rows) + 34
-        title = "Extrair este arquivo?" if single else "Extrair %d arquivos?" % len(paths)
+        title = T("Extrair este arquivo?") if single else T("Extrair %d arquivos?") % len(paths)
         x, y, w, h = dialog(title, BLUE, h)
         sc = dlg["scan"]
         dests = current_dests()
@@ -1768,28 +2142,29 @@ def main():
             draw_text("%s  ·  %s" % (ext_style(paths[0])[0], human(csz)), x + 64, y + 80, 14, TXT2)
         else:
             icon_archive(x + 18, y + 56, paths[0])
-            draw_text("%d arquivos marcados" % len(paths), x + 64, y + 54, 20, TXT, w - 84)
+            draw_text(T("%d arquivos marcados") % len(paths), x + 64, y + 54, 20, TXT, w - 84)
             csz = 0
             for p in paths:
                 try:
                     csz += os.path.getsize(p)
                 except OSError:
                     pass
-            draw_text("Total compactado: %s" % human(csz), x + 64, y + 80, 14, TXT2)
+            draw_text(T("Total compactado: %s") % human(csz), x + 64, y + 80, 14, TXT2)
         # conteúdo / espaço
         if sc.msg:
-            draw_text("Não consegui ler o conteúdo: " + sc.msg, x + 18, y + 112, 15, ORANGE, w - 36)
+            draw_text(T("Não consegui ler o conteúdo: ") + sc.msg, x + 18, y + 112, 15, ORANGE, w - 36)
         elif sc.done:
-            draw_text("Descompactado: %s  ·  %d itens" % (human(sc.total), sc.items), x + 18, y + 112, 16, TXT)
+            draw_text(T("Descompactado: %s  ·  %d itens") % (human(sc.total), sc.items)
+                      + (("  ·  " + T("Com senha")) if sc.encrypted else ""), x + 18, y + 112, 16, TXT)
         else:
-            draw_text("Descompactado: calculando…  (%d itens)" % sc.items, x + 18, y + 112, 16, TXT2)
+            draw_text(T("Descompactado: calculando…  (%d itens)") % sc.items, x + 18, y + 112, 16, TXT2)
         free = nearest_free(dests[0]) if dests else None
         if free is not None:
             if sc.done and not sc.msg and sc.total > free:
-                draw_text("ESPAÇO INSUFICIENTE: precisa de %s, livre %s" % (human(sc.total), human(free)),
+                draw_text(T("ESPAÇO INSUFICIENTE: precisa de %s, livre %s") % (human(sc.total), human(free)),
                           x + 18, y + 136, 16, RED, w - 36)
             else:
-                draw_text("Livre no destino: %s" % human(free), x + 18, y + 136, 15, TXT2)
+                draw_text(T("Livre no destino: %s") % human(free), x + 18, y + 136, 15, TXT2)
         # linhas
         ry = y + 164
         cur = rows[dlg["row"]]
@@ -1800,14 +2175,14 @@ def main():
                 rect(x + 8, ry, w - 16, rh - 4, SEL)
                 rect(x + 8, ry, 4, rh - 4, BLUE)
             if r == "mode":
-                draw_text("Destino  →  " + (dests[0] if single else "(ao lado de cada arquivo)"
+                draw_text(T("Destino  →  ") + (dests[0] if single else T("(ao lado de cada arquivo)")
                                              if not DEST_MODES[dest_mode][1] else dest_dir or cwd),
                           x + 20, ry + 2, 14, TXT2, w - 40, left_cut=True)
                 draw_text("◄", x + 20, ry + 20, 18, BLUE_T)
-                draw_text(DEST_MODES[dest_mode][0], x + 46, ry + 20, 18, TXT, w - 110)
+                draw_text(T(DEST_MODES[dest_mode][0]), x + 46, ry + 20, 18, TXT, w - 110)
                 draw_text("►", x + w - 40, ry + 20, 18, BLUE_T)
             elif r == "folder":
-                draw_text("Pasta de destino  (A para trocar)", x + 20, ry + 2, 14, TXT2)
+                draw_text(T("Pasta de destino  (A para trocar)"), x + 20, ry + 2, 14, TXT2)
                 draw_text(dest_dir or cwd, x + 20, ry + 20, 18, BLUE_T, w - 60, left_cut=True)
             elif r == "delete":
                 on = dlg["delete"]
@@ -1815,54 +2190,133 @@ def main():
                 rect(x + 22, ry + 7, 22, 22, RED if on else WHITE)
                 if on:
                     draw_text("✓", x + 33, ry + 6, 20, WHITE, center=True)
-                lbl = "Apagar o original depois" if single else "Apagar os originais depois"
+                lbl = T("Apagar o original depois") if single else T("Apagar os originais depois")
                 draw_text(lbl, x + 58, ry + 7, 19, TXT)
                 if on:
-                    draw_text_r("só se não houver erros", x + w - 20, ry + 10, 14, RED)
+                    draw_text_r(T("só se não houver erros"), x + w - 20, ry + 10, 14, RED)
             elif r == "view":
-                draw_text("Ver o conteúdo do arquivo", x + 20, ry + 8, 19, BLUE_T)
+                draw_text(T("Ver o conteúdo do arquivo"), x + 20, ry + 8, 19, BLUE_T)
                 draw_text("›", x + w - 34, ry + 4, 26, BLUE_T)
             elif r == "go":
                 if focus:
                     rect(x + 14, ry, w - 28, rh - 4, BLUE_D)
                 rect(x + 18, ry + 4, w - 36, rh - 12, BLUE)
-                draw_text("Extrair" if single else "Extrair %d arquivos" % len(paths), x + w // 2, ry + 8,
+                draw_text(T("Extrair") if single else T("Extrair %d arquivos") % len(paths), x + w // 2, ry + 8,
                           20, WHITE, center=True)
             ry += rh
-        draw_text("Cima/Baixo escolher   Esq/Dir alterar   A confirmar   B cancelar", x + w // 2, y + h - 26,
+        draw_text(T("Cima/Baixo escolher   Esq/Dir alterar   A confirmar   B cancelar"), x + w // 2, y + h - 26,
                   14, TXT2, w - 20, center=True)
 
     def draw_menu():
         rows = menu_rows()
-        x, y, w, h = dialog("Menu", BLUE, 44 + len(rows) * 42 + 44, w=480)
+        x, y, w, h = dialog(T("Menu"), BLUE, 44 + len(rows) * 42 + 44, w=480)
         for i, (lbl, _id, en) in enumerate(rows):
             ry = y + 52 + i * 42
             if i == mrow:
                 rect(x + 8, ry, w - 16, 38, SEL)
                 rect(x + 8, ry, 4, 38, BLUE)
             draw_text(lbl, x + 24, ry + 8, 19, TXT if en else DISABLED, w - 48)
-        draw_text("Cima/Baixo escolher   A confirmar   B fechar", x + w // 2, y + h - 28, 14, TXT2, w - 20,
+        draw_text(T("Cima/Baixo escolher   A confirmar   B fechar"), x + w // 2, y + h - 28, 14, TXT2, w - 20,
                   center=True)
+
+    def draw_web():
+        rect(0, 0, W, H, BG)
+        rect(0, 0, W, 44, BLUE)
+        draw_text(T("Painel web"), 16, 8, 22, WHITE)
+        pw_ = web
+        ip_ = pw_.ip
+        top_ = 56
+        if not ip_:
+            draw_text(T("Sem conexão Wi-Fi"), W // 2, 150, 26, RED, center=True)
+            draw_text(T("Conecte o console a uma rede Wi-Fi e abra o painel de novo."), W // 2, 195, 17, TXT2, W - 40,
+                      center=True)
+            footer([("B", "Parar e voltar")])
+            return
+        url = pw_.url
+        if web_qr["url"] != url:
+            try:
+                web_qr["m"] = rdx_qr.make_qr(url, "L")
+            except Exception:
+                web_qr["m"] = None
+            web_qr["url"] = url
+        m = web_qr["m"]
+        avail = H - top_ - 44
+        qsz = 0
+        if m:
+            n = len(m)
+            sc = max(3, min(avail // (n + 8), int(W * 0.36) // (n + 8)))
+            qsz = (n + 8) * sc
+            qx, qy = 14, top_ + (avail - qsz) // 2
+            rect(qx, qy, qsz, qsz, (255, 255, 255))
+            # desenha em faixas (horizontais e verticais) para não aparecerem frestas entre
+            # módulos vizinhos quando a tela escala a imagem por um fator quebrado
+            def runs(get):
+                for a_ in range(n):
+                    b_ = 0
+                    while b_ < n:
+                        if get(a_, b_):
+                            c_ = b_
+                            while c_ < n and get(a_, c_):
+                                c_ += 1
+                            yield a_, b_, c_ - b_
+                            b_ = c_
+                        else:
+                            b_ += 1
+            for yy, x0, ln in runs(lambda a_, b_: m[a_][b_]):
+                rect(qx + (x0 + 4) * sc, qy + (yy + 4) * sc, ln * sc, sc, (0, 0, 0))
+            for xx, y0, ln in runs(lambda a_, b_: m[b_][a_]):
+                rect(qx + (xx + 4) * sc, qy + (y0 + 4) * sc, sc, ln * sc, (0, 0, 0))
+        tx = 14 + qsz + 18
+        tw = W - tx - 12
+
+        def wrapped(txt, yy, size, color):
+            line = ""
+            for wd in txt.split(" "):
+                cand = (line + " " + wd).strip()
+                if line and text_w(cand, size) > tw:
+                    draw_text(line, tx, yy, size, color, tw)
+                    yy += size + 6
+                    line = wd
+                else:
+                    line = cand
+            draw_text(line, tx, yy, size, color, tw)
+            return yy + size + 8
+
+        yy = top_ + 2
+        yy = wrapped(T("1. Conecte o celular na mesma rede Wi-Fi"), yy, 16, TXT)
+        yy = wrapped(T("2. Escaneie o QR Code com a câmera"), yy, 16, TXT)
+        yy = wrapped(T("3. Ou abra este endereço no navegador:"), yy, 16, TXT)
+        draw_text("http://%s:%d" % (ip_, pw_.port), tx, yy + 2, 21, BLUE_T, tw)
+        yy += 34
+        draw_text(T("Chave desta sessão: %s") % pw_.key, tx, yy, 15, TXT2, tw)
+        draw_text(T("Pasta compartilhada: %s") % pw_.root, tx, yy + 22, 15, TXT2, tw)
+        draw_text(T("Aparelhos conectados: %d") % len(pw_.clients), tx, yy + 48, 16, GREEN, tw)
+        with pw_.lock:
+            ev = list(pw_.events[-3:])
+        for i, (hh, tt) in enumerate(ev):
+            draw_text("%s  %s" % (hh, tt), tx, yy + 74 + i * 18, 14, TXT2, tw)
+        wrapped(T("Rede local, sem criptografia: use só em Wi-Fi confiável."), H - 36 - 52, 13, ORANGE)
+        footer([("B", "Parar e voltar")])
 
     def draw_working():
         j = job
         single = j.total == 1
-        x, y, w, h = dialog("Extraindo..." if single else "Extraindo %d arquivos..." % j.total, BLUE,
+        x, y, w, h = dialog(T("Extraindo...") if single else T("Extraindo %d arquivos...") % j.total, BLUE,
                             240 if single else 280)
         cur = j.cur
         name = os.path.basename(j.jobs[min(j.idx, j.total - 1)][0])
         yy = y + 58
         if not single:
-            draw_text("Arquivo %d de %d" % (j.idx + 1, j.total), x + 20, yy, 16, TXT2)
+            draw_text(T("Arquivo %d de %d") % (j.idx + 1, j.total), x + 20, yy, 16, TXT2)
             progress(x + 20, yy + 24, w - 40, 8, (j.idx * 100 + (cur.pct if cur else 0)) / j.total, GREEN)
             yy += 44
         draw_text(name, x + 20, yy, 18, TXT, w - 40)
         pct = cur.pct if cur else 0
         progress(x + 20, yy + 38, w - 40, 28, pct)
         draw_text("%d%%" % pct, x + w // 2, yy + 41, 18, TXT, center=True)
-        draw_text("%d arquivos" % (cur.files if cur else 0), x + 20, yy + 82, 16, TXT2)
+        draw_text(T("%d arquivos") % (cur.files if cur else 0), x + 20, yy + 82, 16, TXT2)
         draw_text(cur.cur if cur else "", x + 20, yy + 110, 14, TXT2, w - 40, left_cut=True)
-        draw_text("B para cancelar", x + 20, y + h - 30, 14, TXT2)
+        draw_text(T("B para cancelar"), x + 20, y + h - 30, 14, TXT2)
 
     def draw_done():
         j = job
@@ -1873,48 +2327,48 @@ def main():
         if single and res:
             r = res[0]
             ok = r["status"] == "ok"
-            x, y, w, h = dialog("Concluído" if ok else "Erro ao extrair", GREEN if ok else RED, 290)
+            x, y, w, h = dialog(T("Concluído") if ok else T("Erro ao extrair"), GREEN if ok else RED, 290)
             draw_text(os.path.basename(r["path"]), x + 20, y + 56, 16, TXT2, w - 40)
             if ok:
-                draw_text("%d arquivos extraídos" % r["files"], x + 20, y + 86, 24, GREEN)
-                draw_text("Em:", x + 20, y + 124, 14, TXT2)
+                draw_text(T("%d arquivos extraídos") % r["files"], x + 20, y + 86, 24, GREEN)
+                draw_text(T("Em:"), x + 20, y + 124, 14, TXT2)
                 draw_text(r["dest"], x + 20, y + 142, 17, BLUE_T, w - 40, left_cut=True)
                 if r["warns"]:
-                    draw_text("%d itens ignorados (nomes/links não suportados)" % r["warns"],
+                    draw_text(T("%d itens ignorados (nomes/links não suportados)") % r["warns"],
                               x + 20, y + 176, 15, ORANGE, w - 40)
                 if j.delete_after:
                     if r["deleted"]:
-                        draw_text("Arquivo original apagado", x + 20, y + 200, 16, GREEN)
+                        draw_text(T("Arquivo original apagado"), x + 20, y + 200, 16, GREEN)
                     else:
-                        draw_text("Original mantido (houve erro ou itens ignorados)", x + 20, y + 200, 16, ORANGE, w - 40)
+                        draw_text(T("Original mantido (houve erro ou itens ignorados)"), x + 20, y + 200, 16, ORANGE, w - 40)
             else:
-                draw_text(r["msg"] or "Erro desconhecido", x + 20, y + 90, 19, RED, w - 40)
-                draw_text("Detalhes em log.txt", x + 20, y + 130, 15, TXT2)
+                draw_text(r["msg"] or T("Erro desconhecido"), x + 20, y + 90, 19, RED, w - 40)
+                draw_text(T("Detalhes em log.txt"), x + 20, y + 130, 15, TXT2)
             button(x + 18, y + h - 54, "A", "OK", GREEN if ok else RED)
             return
         cancelled = j.cancel
         all_fail = (n_ok == 0)
         head = RED if (all_fail and not cancelled) else (ORANGE if (problems or cancelled) else GREEN)
-        title = "Cancelado" if cancelled else ("Erro ao extrair" if all_fail else
-                                                ("Concluído com avisos" if problems else "Concluído"))
+        title = T("Cancelado") if cancelled else (T("Erro ao extrair") if all_fail else
+                                                   (T("Concluído com avisos") if problems else T("Concluído")))
         shown = problems[:4]
         h = 200 + len(shown) * 24 + (20 if len(problems) > 4 else 0)
         x, y, w, h = dialog(title, head, max(h, 250))
-        draw_text("%d de %d extraídos" % (n_ok, j.total), x + 20, y + 62, 24, GREEN if n_ok == j.total else ORANGE)
+        draw_text(T("%d de %d extraídos") % (n_ok, j.total), x + 20, y + 62, 24, GREEN if n_ok == j.total else ORANGE)
         yy = y + 100
         if j.delete_after:
-            draw_text("Originais apagados: %d" % j.deleted, x + 20, yy, 16, TXT)
+            draw_text(T("Originais apagados: %d") % j.deleted, x + 20, yy, 16, TXT)
             yy += 26
         if cancelled:
-            draw_text("Os arquivos já extraídos foram mantidos", x + 20, yy, 15, TXT2, w - 40)
+            draw_text(T("Os arquivos já extraídos foram mantidos"), x + 20, yy, 15, TXT2, w - 40)
             yy += 26
         for r in shown:
-            msg = r["msg"] or ("%d itens ignorados" % r["warns"])
+            msg = r["msg"] or (T("%d itens ignorados") % r["warns"])
             draw_text("• %s: %s" % (os.path.basename(r["path"]), msg), x + 20, yy, 15, ORANGE if r["status"] == "ok" else RED, w - 40)
             yy += 24
         if len(problems) > 4:
-            draw_text("... e mais %d" % (len(problems) - 4), x + 20, yy, 14, TXT2)
-        draw_text("Detalhes em log.txt" if problems else "", x + 20, y + h - 70, 14, TXT2)
+            draw_text(T("... e mais %d") % (len(problems) - 4), x + 20, yy, 14, TXT2)
+        draw_text(T("Detalhes em log.txt") if problems else "", x + 20, y + h - 70, 14, TXT2)
         button(x + 18, y + h - 54, "A", "OK", GREEN if head == GREEN else head)
 
     def finish_job():
@@ -2128,7 +2582,7 @@ def main():
             r["loader"] = TextLoader(path)
             r["loader"].start()
         elif rdx_docs is None:
-            r["err"] = "Leitor indisponível (falta rdx_docs.py)"
+            r["err"] = T("Leitor indisponível (falta rdx_docs.py)")
         else:
             r["loader"] = rdx_docs.DocLoader(path)
             r["loader"].start()
@@ -2169,14 +2623,14 @@ def main():
         info = ""
         if ld is not None:
             if not ld.done and ld.pages:
-                info = "Carregando %d/%d" % (ld.page_done, ld.pages)
+                info = T("Carregando %d/%d") % (ld.page_done, ld.pages)
             elif not ld.done:
-                info = "Carregando..."
+                info = T("Carregando...")
             elif L:
                 if ld.kind in ("pdf", "xlsx") and r["seps"]:
                     import bisect
                     pg = bisect.bisect_right(r["seps"], r["top"])
-                    info = "%s %d/%d" % ("Pág" if ld.kind == "pdf" else "Aba", max(1, pg), len(r["seps"]))
+                    info = "%s %d/%d" % (T("Pág") if ld.kind == "pdf" else T("Aba"), max(1, pg), len(r["seps"]))
                 else:
                     info = "%d%%" % min(100, (r["top"] * 100) // max(1, len(L) - 1))
         if info:
@@ -2184,12 +2638,12 @@ def main():
         # corpo
         if not L:
             if r["err"] or (ld is not None and ld.done):
-                msg = r["err"] or (ld.msg or "Documento vazio")
+                msg = r["err"] or (ld.msg or T("Documento vazio"))
                 draw_text(msg, W // 2, H // 2 - 20, 19, RED, W - 60, center=True)
             else:
-                draw_text("Abrindo o documento...", W // 2, H // 2 - 30, 20, dim, center=True)
+                draw_text(T("Abrindo o documento..."), W // 2, H // 2 - 30, 20, dim, center=True)
                 if ld is not None and ld.pages:
-                    draw_text("página %d de %d" % (ld.page_done, ld.pages), W // 2, H // 2 + 2, 16, dim, center=True)
+                    draw_text(T("página %d de %d") % (ld.page_done, ld.pages), W // 2, H // 2 + 2, 16, dim, center=True)
         y = RD_TOP
         i = r["top"]
         while i < len(L) and y < RD_BOT:
@@ -2348,7 +2802,7 @@ def main():
                             adv = True               # botão já usado = pular este passo
                             calib_skipped.append(key)
                         else:
-                            calib_msg = "Botão já usado, escolha outro"
+                            calib_msg = T("Botão já usado, escolha outro")
                     else:
                         calib_got[key] = tok
                         adv = True
@@ -2429,6 +2883,8 @@ def main():
                             marked.clear()
                         elif mid == "toggle":
                             toggle_mark(items[sel][2])
+                        elif mid == "web":
+                            web_open()
                         elif mid == "options":
                             state = "options"
                             orow = 0
@@ -2535,6 +2991,9 @@ def main():
             elif state == "fileop":
                 if act == "b" and fo:
                     fo.request_cancel()
+            elif state == "web":
+                if act in ("b", "start", "a"):
+                    web_close()
             elif state == "msg":
                 if act in ("a", "b", "start"):
                     state = msgbox.get("back", "browse")
@@ -2564,11 +3023,11 @@ def main():
                     orow = (orow - 1) % len(rows_)
                 elif act == "down":
                     orow = (orow + 1) % len(rows_)
-                elif act in ("left", "right") and rows_[orow][0] in ("tema", "ordem", "todos"):
+                elif act in ("left", "right") and rows_[orow][0] in ("tema", "ordem", "todos", "idioma"):
                     toggle_opt(rows_[orow][0], 1 if act == "right" else -1)
                 elif act == "a":
                     k_ = rows_[orow][0]
-                    if k_ in ("tema", "ordem", "todos"):
+                    if k_ in ("tema", "ordem", "todos", "idioma"):
                         toggle_opt(k_, 1)
                     elif k_ == "botoes":
                         if joys:
@@ -2591,6 +3050,10 @@ def main():
                     finish_job()
                     state = "browse"
 
+        if state == "working" and job is not None and job.ask:
+            ask_ = job.ask
+            kb_open((T("Senha incorreta: %s") if ask_["wrong"] else T("Senha: %s")) % ask_["name"], "",
+                    pw_submit, pw=True, cancel=pw_cancel)
         if state == "working" and job is not None and job.status == "done":
             state = "done"
         if state == "fileop" and fo is not None and fo.status == "done":
@@ -2598,7 +3061,7 @@ def main():
 
         # ---- desenho ----
         if state == "pick":
-            draw_list("Escolher pasta de destino", pitems, psel, ptop, pcwd, pick_hints, marks=False)
+            draw_list(T("Escolher pasta de destino"), pitems, psel, ptop, pcwd, pick_hints, marks=False)
         elif state == "contents":
             draw_contents()
         elif state == "reader":
@@ -2606,18 +3069,18 @@ def main():
         else:
             draw_list("RdX Explorer", items, sel, top, cwd, browse_hints)
             if state == "calib":
-                x, y, w, h = dialog("Configurar botões", BLUE, 290)
+                x, y, w, h = dialog(T("Configurar botões"), BLUE, 290)
                 step = calib_steps[calib_i]
-                draw_text("Empurre o analógico:" if step[0] in ("ah", "av") else "Pressione o botão:",
+                draw_text(T("Empurre o analógico:") if step[0] in ("ah", "av") else T("Pressione o botão:"),
                           x + w // 2, y + 66, 20, TXT2, center=True)
-                draw_text(step[1], x + w // 2, y + 100, 40, BLUE_T, w - 40, center=True)
-                draw_text("%d de %d" % (calib_i + 1, len(calib_steps)), x + w // 2, y + 160, 18, TXT2, center=True)
+                draw_text(T(step[1]), x + w // 2, y + 100, 40, BLUE_T, w - 40, center=True)
+                draw_text(T("%d de %d") % (calib_i + 1, len(calib_steps)), x + w // 2, y + 160, 18, TXT2, center=True)
                 if calib_msg:
                     draw_text(calib_msg, x + w // 2, y + 195, 18, RED, center=True)
                 if step[0] in CALIB_OPT:
-                    draw_text("Opcional: para pular, aperte um botão já usado" if step[0] in ("l", "r")
-                              else "Opcional: para pular, aperte qualquer botão", x + w // 2, y + 225, 15, ORANGE, w - 30, center=True)
-                draw_text("Para pular tudo: ESC no teclado", x + w // 2, y + h - 34, 14, TXT2, center=True)
+                    draw_text(T("Opcional: para pular, aperte um botão já usado") if step[0] in ("l", "r")
+                              else T("Opcional: para pular, aperte qualquer botão"), x + w // 2, y + 225, 15, ORANGE, w - 30, center=True)
+                draw_text(T("Para pular tudo: ESC no teclado"), x + w // 2, y + h - 34, 14, TXT2, center=True)
             elif state == "options":
                 draw_options()
             elif state == "ops":
@@ -2631,27 +3094,29 @@ def main():
             elif state == "msg":
                 draw_msg()
             elif state == "screen":
-                x, y, w, h = dialog("Ajustar tela", BLUE, 330)
-                draw_text("Tela detectada: %dx%d" % (ow.value, oh.value), x + 20, y + 58, 17, TXT2)
-                draw_text("Interface: %dx%d" % (W, H), x + 20, y + 82, 17, TXT2)
+                x, y, w, h = dialog(T("Ajustar tela"), BLUE, 330)
+                draw_text(T("Tela detectada: %dx%d") % (ow.value, oh.value), x + 20, y + 58, 17, TXT2)
+                draw_text(T("Interface: %dx%d") % (W, H), x + 20, y + 82, 17, TXT2)
                 rect(x + 12, y + 116, w - 24, 46, SEL if srow == 0 else BOX)
                 m_ = SCREEN_MODES[smode]
-                draw_text("Resolução:", x + 24, y + 128, 20, TXT)
-                draw_text_r("◄  %s  ►" % ("Automático" if m_ == "auto" else m_), x + w - 24, y + 128, 20, BLUE_T)
+                draw_text(T("Resolução:"), x + 24, y + 128, 20, TXT)
+                draw_text_r("◄  %s  ►" % (T("Automático") if m_ == "auto" else m_), x + w - 24, y + 128, 20, BLUE_T)
                 rect(x + 12, y + 172, w - 24, 46, BLUE if srow == 1 else BOX)
-                draw_text("Aplicar e testar", x + w // 2, y + 183, 21, WHITE if srow == 1 else TXT, center=True)
-                draw_text("O app reinicia. Se a imagem sumir, espere 12 s:", x + w // 2, y + 240, 14, TXT2, w - 30, center=True)
-                draw_text("ele volta sozinho ao modo anterior.", x + w // 2, y + 260, 14, TXT2, w - 30, center=True)
-                draw_text("Cima/Baixo escolher   Esq/Dir alterar   A aplicar   B fechar", x + w // 2, y + h - 30, 13, TXT2, w - 20, center=True)
+                draw_text(T("Aplicar e testar"), x + w // 2, y + 183, 21, WHITE if srow == 1 else TXT, center=True)
+                draw_text(T("O app reinicia. Se a imagem sumir, espere 12 s:"), x + w // 2, y + 240, 14, TXT2, w - 30, center=True)
+                draw_text(T("ele volta sozinho ao modo anterior."), x + w // 2, y + 260, 14, TXT2, w - 30, center=True)
+                draw_text(T("Cima/Baixo escolher   Esq/Dir alterar   A aplicar   B fechar"), x + w // 2, y + h - 30, 13, TXT2, w - 20, center=True)
             elif state == "screen_test":
-                x, y, w, h = dialog("Teste de tela %s" % ("automática" if testing == "auto" else testing), ORANGE, 230)
+                x, y, w, h = dialog(T("Teste de tela %s") % (T("automática") if testing == "auto" else testing), ORANGE, 230)
                 left_ = max(0, int(test_until - time.time()))
-                draw_text("Se você está vendo isto bem,", x + w // 2, y + 70, 20, TXT, center=True)
-                draw_text("aperte qualquer botão para manter.", x + w // 2, y + 98, 20, TXT, center=True)
-                draw_text("Sem resposta em %d s: volta ao modo anterior." % left_, x + w // 2, y + 150, 17, RED, center=True)
+                draw_text(T("Se você está vendo isto bem,"), x + w // 2, y + 70, 20, TXT, center=True)
+                draw_text(T("aperte qualquer botão para manter."), x + w // 2, y + 98, 20, TXT, center=True)
+                draw_text(T("Sem resposta em %d s: volta ao modo anterior.") % left_, x + w // 2, y + 150, 17, RED, center=True)
                 rect(0, 0, W, 3, RED); rect(0, H - 3, W, 3, RED); rect(0, 0, 3, H, RED); rect(W - 3, 0, 3, H, RED)
             elif state == "menu":
                 draw_menu()
+            elif state == "web":
+                draw_web()
             elif state == "confirm":
                 draw_confirm()
             elif state == "working":
@@ -2670,6 +3135,8 @@ def main():
         job.join(2.0)
     if state == "reader" and rd:
         rd_save_pos()
+    if web is not None:
+        web.stop()
     sdl.SDL_Quit()
     log("=== fim ===")
     if restart and not os.environ.get("RDX_NOEXEC"):

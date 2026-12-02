@@ -1,0 +1,3 @@
+7-Zip 26.06 (ARM64, build estatico "7zzs") - https://www.7-zip.org / https://github.com/ip7z/7zip
+Copyright (C) 1999-2026 Igor Pavlov. GNU LGPL (+ unRAR restriction) - veja License.txt.
+O binario nao foi modificado.

@@ -18,6 +18,12 @@ import zipfile
 import zlib
 import xml.etree.ElementTree as ET
 
+try:
+    from rdx_i18n import T
+except Exception:          # sem o módulo de traduções, fica em português
+    def T(s):
+        return s
+
 LOGGER = None
 
 
@@ -236,18 +242,18 @@ class DocxReader:
     def _xml(z, name):
         info = z.getinfo(name)
         if info.file_size > MAX_XML:
-            raise DocError("Documento grande demais para abrir aqui")
+            raise DocError(T("Documento grande demais para abrir aqui"))
         return ET.fromstring(z.read(name))
 
     def run(self):
         try:
             z = zipfile.ZipFile(self.path)
         except zipfile.BadZipFile:
-            raise DocError("Arquivo .docx inválido (se for um .doc antigo, salve como .docx)")
+            raise DocError(T("Arquivo .docx inválido (se for um .doc antigo, salve como .docx)"))
         with z:
             names = set(z.namelist())
             if "word/document.xml" not in names:
-                raise DocError("Arquivo .docx inválido")
+                raise DocError(T("Arquivo .docx inválido"))
             doc = self._xml(z, "word/document.xml")
             if "word/styles.xml" in names:
                 self.styles = _Styles(self._xml(z, "word/styles.xml"))
@@ -255,10 +261,10 @@ class DocxReader:
                 self.numbering = _Numbering(self._xml(z, "word/numbering.xml"))
         body = doc.find(_w("body"))
         if body is None:
-            raise DocError("Documento vazio")
+            raise DocError(T("Documento vazio"))
         self._body(body)
         if not any(b["t"] == "p" for b in self.blocks):
-            self.L.msg = "Documento sem texto"
+            self.L.msg = T("Documento sem texto")
 
     # ---- estrutura ----
     def _body(self, body):
@@ -1402,17 +1408,17 @@ def load_pdf(path, L):
     with open(path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
         if size == 0:
-            raise DocError("Arquivo vazio")
+            raise DocError(T("Arquivo vazio"))
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             if mm[:5] != b"%PDF-" and mm.find(b"%PDF-", 0, 1024) < 0:
-                raise DocError("Não é um PDF válido")
+                raise DocError(T("Não é um PDF válido"))
             doc = PdfDoc(mm)
             if doc.is_encrypted():
-                raise DocError("PDF protegido/criptografado (ainda não suportado)")
+                raise DocError(T("PDF protegido/criptografado (ainda não suportado)"))
             pages = doc.pages()
             if not pages:
-                raise DocError("Não encontrei páginas (PDF danificado ou incompleto)")
+                raise DocError(T("Não encontrei páginas (PDF danificado ou incompleto)"))
             L.pages = len(pages)
             fontcache = {}
             total_chars = 0
@@ -1433,16 +1439,16 @@ def load_pdf(path, L):
                     unreadable += it.unreadable
                 except Exception as e:  # página com problema não derruba o resto
                     _log("pdf página %d: %r" % (pn + 1, e))
-                    blocks = [{"t": "p", "runs": [("(não consegui ler esta página)", 2)], "scale": 1.0,
+                    blocks = [{"t": "p", "runs": [(T("(não consegui ler esta página)"), 2)], "scale": 1.0,
                                "align": "l", "indent": 0, "label": ""}]
-                L.blocks.append({"t": "sep", "text": "Página %d" % (pn + 1)})
+                L.blocks.append({"t": "sep", "text": T("Página %d") % (pn + 1)})
                 L.blocks.extend(blocks)
                 L.page_done = pn + 1
             if total_chars == 0 and not L.cancel:
                 if unreadable:
-                    L.msg = "As fontes deste PDF não permitem extrair o texto"
+                    L.msg = T("As fontes deste PDF não permitem extrair o texto")
                 else:
-                    L.msg = "Este PDF não tem texto (parece digitalizado/imagem)"
+                    L.msg = T("Este PDF não tem texto (parece digitalizado/imagem)")
         finally:
             try:
                 mm.close()
@@ -1563,11 +1569,11 @@ def load_xlsx(path, loader):
     try:
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile:
-        raise DocError("Arquivo .xlsx inválido ou protegido por senha (.xls antigo: salve como .xlsx)")
+        raise DocError(T("Arquivo .xlsx inválido ou protegido por senha (.xls antigo: salve como .xlsx)"))
     with z:
         names = set(z.namelist())
         if "xl/workbook.xml" not in names:
-            raise DocError("Arquivo .xlsx inválido (se for .xls antigo, salve como .xlsx)")
+            raise DocError(T("Arquivo .xlsx inválido (se for .xls antigo, salve como .xlsx)"))
         shared = []
         if "xl/sharedStrings.xml" in names:
             for ev, el in ET.iterparse(z.open("xl/sharedStrings.xml"), events=("end",)):
@@ -1591,7 +1597,7 @@ def load_xlsx(path, loader):
                 tgt = "xl/" + tgt
             sheets.append((sh.get("name", "Planilha"), tgt))
         if not sheets:
-            raise DocError("A planilha não tem abas visíveis")
+            raise DocError(T("A planilha não tem abas visíveis"))
         loader.pages = len(sheets)
         any_data = False
         for si, (name, tgt) in enumerate(sheets):
@@ -1657,12 +1663,12 @@ def load_xlsx(path, loader):
                 rows.append(cells)
                 el.clear()
             if truncated:
-                rows.append([("(planilha cortada em %d linhas)" % SHEET_MAX_ROWS, False)])
+                rows.append([(T("(planilha cortada em %d linhas)") % SHEET_MAX_ROWS, False)])
             if _emit_sheet(loader, name, rows):
                 any_data = True
             loader.page_done = si + 1
         if not any_data:
-            raise DocError("A planilha está vazia")
+            raise DocError(T("A planilha está vazia"))
 
 
 def load_csv(path, loader):
@@ -1685,7 +1691,7 @@ def load_csv(path, loader):
     rows = []
     for rec in csv.reader(text.splitlines(), delimiter=delim):
         if len(rows) >= SHEET_MAX_ROWS:
-            rows.append([("(arquivo cortado em %d linhas)" % SHEET_MAX_ROWS, False)])
+            rows.append([(T("(arquivo cortado em %d linhas)") % SHEET_MAX_ROWS, False)])
             break
         row = []
         for cell in rec[:SHEET_MAX_COLS]:
@@ -1698,7 +1704,7 @@ def load_csv(path, loader):
             row.append((cell, isn))
         rows.append(row)
     if not _emit_sheet(loader, os.path.basename(path), rows):
-        raise DocError("Arquivo vazio")
+        raise DocError(T("Arquivo vazio"))
     loader.pages = 1
     loader.page_done = 1
 
@@ -1733,10 +1739,10 @@ class DocLoader(threading.Thread):
         except DocError as e:
             self.msg = str(e)
         except MemoryError:
-            self.msg = "Memória insuficiente para abrir este arquivo"
+            self.msg = T("Memória insuficiente para abrir este arquivo")
         except Exception as e:  # noqa
             import traceback
             _log("ERRO leitor: " + traceback.format_exc())
-            self.msg = "Não consegui abrir: " + (str(e) or e.__class__.__name__)
+            self.msg = T("Não consegui abrir: ") + (str(e) or e.__class__.__name__)
         finally:
             self.done = True

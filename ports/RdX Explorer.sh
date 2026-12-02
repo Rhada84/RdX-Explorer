@@ -3,6 +3,7 @@
 
 DIR="$(cd "$(dirname "$0")" && pwd)/RdXExplorer"
 cd "$DIR" || exit 1
+chmod +x "$DIR/bin/7zz" 2>/dev/null
 
 # limpa a tela do console antes de abrir
 printf "\033c" > /dev/tty1 2>/dev/null

@@ -1,5 +1,5 @@
-RdX EXPLORER para R36S (dArkOS)  -  versão 1.0.0-beta.1
-=====================================================
+RdX EXPLORER para R36S (dArkOS)  -  versão 1.0.0-beta.3
+=======================================================
 
 Instalação
 ----------
@@ -99,9 +99,31 @@ Opções (START > Opções)
   Ordenar a lista .. Nome, Data ou Tamanho (também no botão SELECT)
   Mostrar todos .... Sim: lista todos os arquivos (menos os de sistema/ocultos);
                      Não: só compactados e documentos
+  Idioma ........... Português (BR), English ou Español (troca na hora)
   Configurar botões  refaz o mapeamento dos botões
   Ajustar tela ..... escolhe a resolução (veja abaixo)
-O tema e a ordem ficam salvos em opcoes.json.
+O tema, a ordem e o idioma ficam salvos em opcoes.json. Na primeira vez o
+idioma segue o do sistema (português, espanhol; qualquer outro vira inglês).
+
+Painel web (celular)
+START > Painel web. O console mostra um QR Code e o endereço (ex.: http://192.168.0.23:8080).
+Conecte o celular na MESMA rede Wi-Fi e escaneie o QR Code com a câmera. No navegador do
+celular você pode navegar, baixar, enviar arquivos (upload), renomear, excluir e criar pastas
+dentro de /roms. Segurança: a chave do QR é aleatória a cada vez que o painel abre, o servidor
+só fica ativo enquanto a tela do painel está aberta (B para parar) e links simbólicos que saem
+de /roms são recusados. É HTTP simples (sem criptografia): use só em Wi-Fi de confiança.
+Sem Wi-Fi o painel avisa. Arquivos enviados com nome repetido ganham " (1)".
+
+Arquivos com senha
+------------------
+Ao extrair um arquivo ZIP, 7z ou RAR protegido por senha, o app abre o teclado na tela e pede a
+senha (o texto fica oculto; SELECT mostra/esconde). Se a senha estiver errada,
+pede de novo. Cancelar pula só aquele arquivo e o lote continua. Uma senha que
+funcionou é testada automaticamente nos próximos arquivos do mesmo lote.
+Na tela de confirmação aparece "Com senha" quando o arquivo é protegido.
+O ZIP usa a libarchive; 7z e RAR usam o 7-Zip
+embutido (pasta bin/7zz, 7-Zip 26.06 de Igor Pavlov, licença em bin/License.txt).
+Se a senha estiver errada nada é extraído (sem arquivos pela metade).
 
 Planilhas (.xlsx, .csv, .tsv)
 -----------------------------
@@ -149,7 +171,7 @@ cab, iso, lzh, cpio.
 
 Limitações
 ----------
-- Arquivos com senha ainda não são suportados.
+- Com senha: ZIP, 7z e RAR (7z/RAR dependem do binário bin/7zz). Arquivos em várias partes não.
 - Arquivos em várias partes (.part1.rar, .7z.001) não são juntados.
 - Em tar.gz/tar.xz grandes, calcular o tamanho descompactado pode demorar
   (acontece em segundo plano, você pode extrair sem esperar).
