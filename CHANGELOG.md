@@ -2,7 +2,7 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versionamento [SemVer](https://semver.org/lang/pt-BR/).
 
-## [1.0.0-beta.3] - 2026-12-02
+## [1.0.0-beta.4] - 2026-12-02
 
 ### Adicionado
 - **Painel web com QR Code** (START > Painel web): gerencia os arquivos do console pelo navegador do celular na mesma rede Wi-Fi (listar, baixar, enviar, renomear, excluir, nova pasta). Chave aleatória por sessão, restrito a `/roms`, servidor ativo só com a tela aberta. Gerador de QR Code próprio, em Python puro (`rdx_qr.py`), e servidor só com a biblioteca padrão (`rdx_web.py`).
@@ -20,7 +20,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). 
 
 ### Alterado
 - O rótulo do passo de botão "Y" na configuração agora diz "Y (arquivo)" (antes "Y (ordenar)", que já não era a função).
-- 7z e RAR com senha mostravam uma mensagem de que não eram suportados (a beta.3 passou a suportá-los).
+- 7z e RAR com senha mostravam uma mensagem de que não eram suportados (a beta.4 passou a suportá-los).
 
 ## [1.0.0-beta.1] - 2026-11-29
 

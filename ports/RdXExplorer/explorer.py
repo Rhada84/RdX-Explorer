@@ -21,7 +21,7 @@ import traceback
 from ctypes import (byref, c_char_p, c_int, c_int64, c_size_t, c_uint, c_uint8,
                     c_uint32, c_void_p, POINTER)
 
-VERSION = "1.0.0-beta.3"
+VERSION = "1.0.0-beta.4"
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)

@@ -1,4 +1,4 @@
-RdX EXPLORER para R36S (dArkOS)  -  versão 1.0.0-beta.3
+RdX EXPLORER para R36S (dArkOS)  -  versão 1.0.0-beta.4
 =======================================================
 
 Instalação
